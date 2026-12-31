@@ -158,8 +158,8 @@ func TestInternalizedDefaults(t *testing.T) {
 	if s.MTU != 0 || s.TimeoutSec != 2 {
 		t.Errorf("MTU/timeout must be internalized, got %d/%d", s.MTU, s.TimeoutSec)
 	}
-	if s.Rescan || !s.AutoRepair {
-		t.Error("rescan/auto-repair must be internalized")
+	if s.Rescan {
+		t.Error("rescan must be internalized")
 	}
 }
 

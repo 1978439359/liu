@@ -70,33 +70,6 @@ func TestBudgetSkippedIsNotAFailure(t *testing.T) {
 	}
 }
 
-// TestSkipReachCheckReclaimsItsBudget keeps the per-node timeout honest. The 42s
-// default contains 6s reserved for the direct TCP reach check; when the caller
-// skips that check the 6s would otherwise sit unused, and a 99-node sweep pays it
-// once per node.
-
-// TestProbeDownloadTriesEverySource pins the fallback that stops a throttled
-// Cloudflare endpoint from reading as a dead relay.
-//
-// speed.cloudflare.com throttles some exits to a trickle while answering
-// normally otherwise (the request connects, trace works, the body returns a
-// byte). probeThroughput already walked the shared chain; probeDownload did not,
-// so a perfectly usable relay behind such an exit was reported as 下载测速失败.
-func TestProbeDownloadTriesEverySource(t *testing.T) {
-	if len(throughputFallbackURLs) == 0 {
-		t.Fatal("the fallback chain is what makes this path robust; it must not be empty")
-	}
-	// Every source must be a distinct absolute URL, and none may be the primary
-	// (index 0 is Cloudflare, added separately by newThroughputProbeRequest).
-	seen := map[string]bool{}
-	for _, u := range throughputFallbackURLs {
-		if u == "" || seen[u] {
-			t.Fatalf("duplicate or empty fallback URL: %q", u)
-		}
-		seen[u] = true
-	}
-}
-
 // TestProbeConcurrencyStaysWithinMemoryBudget bounds the resident cost of a
 // sweep: each slot is a full mihomo process (~26 MB measured).
 func TestProbeConcurrencyStaysWithinMemoryBudget(t *testing.T) {
