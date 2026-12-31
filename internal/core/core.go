@@ -262,6 +262,15 @@ func (c *Core) WaitReady(ctx context.Context) error {
 	}
 }
 
+// ControllerReady reports whether the local mihomo external-controller answers.
+// It never contacts a public service and is intended only as a minimal core-ready check.
+func ControllerReady(apiPort int) bool {
+	if apiPort <= 0 || apiPort > 65535 {
+		return false
+	}
+	return pingController("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/version")
+}
+
 // CrashCode reports the Windows exception code the core died with, if it died
 // on one (0xC0000005 and friends) rather than being stopped or exiting cleanly.
 func (c *Core) CrashCode() (uint32, bool) {

@@ -40,7 +40,7 @@ func TestSettingsRowsMatchContract(t *testing.T) {
 		"set:autostart", "set:autoconnect", "set:closetotray", "drop:lang",
 		"drop:family", "set:capturetun", "set:mixedport", "set:allowlan",
 		"drop:preset", "set:domdirect", "set:domproxy",
-		"drop:rank", "set:picknode", "core:update",
+		"drop:rank", "set:picknode",
 		// The two stacked exits. They were dropped in the settings rewrite while
 		// their click handlers and the whole connect path stayed behind, which
 		// made a shipped feature unreachable from the UI.
@@ -140,7 +140,6 @@ func TestInternalizedDefaults(t *testing.T) {
 		MTU:        900,
 		TimeoutSec: 30,
 		Rescan:     true,
-		AutoRepair: false,
 	}
 	s.normalize()
 
@@ -164,14 +163,13 @@ func TestInternalizedDefaults(t *testing.T) {
 	}
 }
 
-// TestResetKeepsUserContent: 恢复默认 must not destroy a subscription, the
-// pinned node, or the control code — those are expensive or impossible to
-// rebuild, and silently losing one is a data-loss bug behind a preferences UI.
+// TestResetKeepsUserContent: 恢复默认 must not destroy a subscription or the
+// pinned node — those are expensive or impossible to rebuild, and silently
+// losing one is a data-loss bug behind a preferences UI.
 func TestResetKeepsUserContent(t *testing.T) {
 	old := defaultSettings()
 	old.Proto = protoMASQUE
 	old.Pin = "188.114.97.198:4500"
-	old.ControlCode = "ABCD-EFGH-IJKL-MNOP"
 	old.Starred = []string{"a.example", "b.example"}
 	old.SubSources = []SubSource{{ID: "s1", Name: "mine", URL: "https://example.com/sub", Kind: "url"}}
 	old.CustomProxies = []ProxySpec{{Name: "n1", SubID: "s1"}}
@@ -187,7 +185,6 @@ func TestResetKeepsUserContent(t *testing.T) {
 	d.ActiveSub = old.ActiveSub
 	d.Pin = old.Pin
 	d.Starred = old.Starred
-	d.ControlCode = old.ControlCode
 	d.Proto = old.Proto
 	d.normalize()
 
@@ -199,9 +196,6 @@ func TestResetKeepsUserContent(t *testing.T) {
 	}
 	if d.Pin != old.Pin {
 		t.Errorf("the pinned node must survive a reset: %q", d.Pin)
-	}
-	if d.ControlCode == "" {
-		t.Error("the control code must survive a reset")
 	}
 	if len(d.Starred) != 2 {
 		t.Errorf("starred endpoints must survive a reset, got %v", d.Starred)

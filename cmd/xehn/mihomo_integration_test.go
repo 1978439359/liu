@@ -280,7 +280,7 @@ func TestMihomoAcceptsRenderedConfig(t *testing.T) {
 // TestCoreCapabilityProbe proves the probe configs the capability gate feeds
 // mihomo parse exactly like the full renders above: a probe YAML whose keys
 // drift to a deeper mapping level fails as invalid YAML and would mark every
-// protocol unsupported, blocking all connects with "请升级 Core".
+// protocol unsupported, blocking all connects with an unsupported-protocol error.
 func TestCoreCapabilityProbe(t *testing.T) {
 	bin := os.Getenv("WARP_TEST_MIHOMO")
 	if bin == "" {

@@ -13,7 +13,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,7 +23,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
@@ -46,7 +44,7 @@ const guiNativeAvailable = true
 // related instead of hand-sized.
 type fonts struct {
 	f8, f9, f10, f10b, f11b, f12b, f12, f13, f13b, f14, f15, f15b, f16b, f17, f17b, f18b, f22b, f25b, f30b *walk.Font
-	fmono, fmonoM, fmonoL, fmonoV                                                                             *walk.Font
+	fmono, fmonoM, fmonoL, fmonoV                                                                          *walk.Font
 }
 
 // fontSpec is one face of the ramp: where to store it, its family and its size
@@ -177,7 +175,6 @@ type natModel struct {
 
 	coreInstalled bool
 	coreSize      int64
-	coreBusy      bool
 	coreVersion   string          // parsed from `mihomo -v` by the capability probe
 	capab         map[string]bool // protocol → core can parse its config
 
@@ -232,11 +229,11 @@ type natModel struct {
 	// the session's focus is, so pressing 定位 snaps straight back.
 	panLon, panLat float64
 	// Drag state: where the pointer grabbed and what the pan was at that moment.
-	mapDrag       bool
-	mapDragX      int
-	mapDragY      int
-	mapDragLon    float64
-	mapDragLat    float64
+	mapDrag    bool
+	mapDragX   int
+	mapDragY   int
+	mapDragLon float64
+	mapDragLat float64
 	// Focus animation. fromLon/fromLat are the point the map is leaving,
 	// focusAt is when the move started, and the map eases from the old focus to
 	// the new one over mapMoveDur so connecting visibly SLIDES instead of
@@ -294,28 +291,8 @@ type natModel struct {
 
 	// set is the persisted preference file, kept in the model so every page
 	// renders straight from it.
-	set       clientSettings
-	setDirty  bool // a setting changed while connected: reconnect applies it
-	updLatest string
-	// updAvail is the version a completed check found to be newer; when it is
-	// set the update card's primary button installs it instead of checking.
-	updAvail   string
-	updChecked bool
-	updTime    time.Time
-	updBusy    bool
-	updNote    string
-
-	// Remote control: this install's code lives in the settings file, and
-	// control is the last verdict read from the published stop list. The
-	// verdict is cached on disk, so a restart cannot quietly put a stopped
-	// client back into service while the network is unreachable.
-	control     controlState
-	controlBusy bool
-
-	// geoBusy is true while the geo databases the bypass preset needs are
-	// downloading, so a second click cannot start a second transfer.
-	geoBusy bool
-
+	set      clientSettings
+	setDirty bool // a setting changed while connected: reconnect applies it
 	// scrollDrag is the settings scrollbar's grab state. The wheel alone was
 	// the only way to scroll that page, which is what users complained about.
 	scrollDrag   bool
@@ -329,7 +306,9 @@ type natModel struct {
 	// overlays is the modal stack. Each entry is drawn by the normal paint pass
 	// (last, over the page) instead of opening a second window, so prompts
 	// share this window's palette and follow a theme switch. See topOverlay.
-	overlays []*overlay
+	overlays    []*overlay
+	uploadBps   int64
+	downloadBps int64
 }
 
 // topOverlay is the modal currently on screen, or nil.
@@ -442,11 +421,6 @@ type natUI struct {
 	// state writes and proxy changes interleaved on one session.
 	repairing atomic.Bool
 
-	// controlChecking serialises the remote-control check: the periodic loop
-	// and the About page's button can fire at the same moment, and two checks
-	// racing on one cached verdict would let the slower (stale) answer win.
-	controlChecking atomic.Bool
-
 	// rescanBusy keeps a burst of clicks on the refresh button (or a click
 	// landing while the frame is redrawn) from starting several 1-2 minute
 	// scans at once. Each one re-registers, rewrites the endpoint cache and
@@ -529,10 +503,6 @@ type natUI struct {
 	// a different span (zoom, resize) needs a rebuild.
 	mapShownLon0, mapShownLat1 float64
 	mapSpanLon, mapSpanLat     float64
-	// ovLogo is the modal header's app mark, decoded and scaled once. A modals
-	// repaint every time the caret blinks, so re-decoding the PNG per frame is
-	// exactly the kind of per-frame work the frame budget cannot afford.
-	ovLogo *walk.Bitmap
 	// probeCarrier is the WARP base the OpenVPN probe dials through, prepared
 	// once per run and cleared when it ends. Written before the probe workers
 	// start, read by them, never touched by the painter.
@@ -709,12 +679,6 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// user chose last time. Autostart is read back from the registry rather
 	// than trusted from the file: the registry is what actually launches the
 	// program, and a value removed by hand must not keep showing as "on".
-	// A leftover .new means an earlier update never finished; a leftover .old
-	// means it did and this is the new binary. Either way, clear them.
-	if exe, eerr := os.Executable(); eerr == nil {
-		cleanupUpdateLeftovers(exe)
-	}
-
 	u.m.set = loadSettings()
 	// A previous session that was killed from Task Manager (or crashed) never
 	// got to put WinINET back, and the browser then stays pointed at a port
@@ -724,19 +688,6 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	u.m.set.AutoStart = autoStartEnabled()
 	u.syncSessionFromSettings()
 
-	// Every install carries a control code from its first run: it is what the
-	// published stop list matches against, so it has to exist before the first
-	// check. Minting it here (not in the settings page) means a client that
-	// never opens Settings still reports an identity.
-	if u.m.set.ensureControlCode() {
-		if err := saveSettings(u.m.set); err != nil {
-			u.addLog(tr("设置保存失败: ")+err.Error(), true)
-		}
-	}
-	// The cached verdict is applied before any network call: a client stopped
-	// last run stays stopped even when this run starts offline.
-	u.m.control = loadControlState()
-	u.m.control.Code = u.m.set.ControlCode
 	u.applyTheme()
 	u.applyLang()
 
@@ -795,10 +746,8 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	go u.shareLoop()
 	go u.spinLoop()
 	go u.caretLoop()
-	go u.guardLogLoop()
-	go u.probeCore()          // stats the core, asks it which protocols it can parse
-	go u.startGeoAutoUpdate() // periodic ruleset refresh, silent unless it changes
-	u.reloadEndpoints(false)  // fast cache read on the (main) GUI goroutine
+	go u.probeCore()         // stats the core, asks it which protocols it can parse
+	u.reloadEndpoints(false) // fast cache read on the (main) GUI goroutine
 	// Pool refresh and latency tests are MANUAL ONLY now. Startup only reads an
 	// already cached list: no network fetch, no TCP probe, no classification.
 	u.loadVPNGateCacheOnly()
@@ -865,19 +814,6 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	u.paintNow()
 	u.invalidate()
 
-	// The licence reminder comes first: it is a condition of using this build,
-	// and it must not be buried under an auto-connect pipeline or a scan.
-	u.showStartupNotice()
-	if u.m.control.Stopped {
-		u.controlStoppedDialog()
-	}
-	// Check once now (the cached verdict may be hours old), then keep checking
-	// for as long as the window lives.
-	u.startControlCheck(false)
-	go u.controlLoop()
-	// Watch the thread the user actually feels. Both probes are passive: the
-	// frame counter rides on paint, the round-trip probe waits from another
-	// goroutine. Nothing is logged until something is actually slow.
 	u.startUIStallProbe()
 	u.startAutoClick()
 
@@ -961,7 +897,6 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	}
 	// Hand health ownership back: this window's claim must not outlive it, or
 	// every other process would keep standing aside for an owner that left.
-	releaseHealthOwner(os.Getpid())
 	u.disposeFonts()
 	u.freeGlowSprites()
 	disposeLogo()
@@ -1400,66 +1335,11 @@ func enableDPIAwareness() {
 // controlLoop re-reads the published stop list while the window is open: a
 // session running when its code gets stopped is torn down on the next tick,
 // not on the next restart.
-func (u *natUI) controlLoop() {
-	t := time.NewTicker(controlCheckEvery)
-	defer t.Stop()
-	for {
-		select {
-		case <-u.ctx.Done():
-			return
-		case <-t.C:
-			u.sync(func() { u.startControlCheck(false) })
-		}
-	}
-}
 
 // startControlCheck runs on the GUI thread: it touches the model, then hands
 // the fetch to a worker that reports back through sync. manual is the About
 // page's button — only a manual check reports an unreachable list, because a
 // periodic one saying "still offline" every quarter hour is just noise.
-func (u *natUI) startControlCheck(manual bool) {
-	if !u.controlChecking.CompareAndSwap(false, true) {
-		return
-	}
-	u.m.controlBusy = true
-	u.invalidate()
-	code := u.m.set.ControlCode
-	prev := u.m.control
-	go func() {
-		st := evaluateControl(u.ctx, code, prev)
-		u.sync(func() {
-			u.controlChecking.Store(false)
-			u.m.controlBusy = false
-			wasStopped := u.m.control.Stopped
-			u.m.control = st
-			if err := saveControlState(st); err != nil {
-				u.addLog(tr("远程控制状态保存失败")+": "+err.Error(), true)
-			}
-			switch {
-			case st.Stopped && !wasStopped:
-				u.addLog(tr("远程控制：本机控制码已被停用"), true)
-				if u.m.connected && !u.m.working {
-					u.doDisconnect()
-				}
-				u.controlStoppedDialog()
-			case st.Stopped:
-				// Already known: keep a live session down, but do not repeat
-				// the dialog on every tick.
-				if u.m.connected && !u.m.working {
-					u.doDisconnect()
-				}
-				if manual {
-					u.controlStoppedDialog()
-				}
-			case manual && !st.Reached:
-				u.addLog(tr("远程控制：停用名单不可达（网络受限），沿用上次结果"), true)
-			case manual:
-				u.addLog(tr("远程控制：控制码正常"), false)
-			}
-			u.invalidate()
-		})
-	}()
-}
 
 // guardLogLoop mirrors the detached health guard's findings into the log panel.
 // The guard is a separate process whose stderr lands in xehn.log, not in this
@@ -1582,32 +1462,8 @@ func (m *natModel) rateFromTotals(upTotal, downTotal int64, now time.Time) (up, 
 }
 
 func (u *natUI) statusLoop() {
-	// A killed client, a crash or a reboot leaves connected:true plus the
-	// PREVIOUS exit IP/country in state.json. The first tick would otherwise
-	// paint that stale (often US) exit for seconds before the idle probe
-	// corrects it — the "starts as America, then shows the local IP" report.
-	// A live mihomo answers its local API instantly; if it does not, there is
-	// no session to display. Do this once at startup, not on every tick.
-	if st, err := loadState(); err == nil && st.Connected {
-		if _, _, terr := core.Traffic(st.APIPort); terr != nil {
-			st.Connected = false
-			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = "", "", "", "", ""
-			st.CorePID, st.PsiphonPID = 0, 0
-			_ = saveState(st)
-		}
-	}
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
-	var blocker string
-	localTick := 0
-	var lip, lcc, lcity string
-	// Consecutive failed tunnel probes. An endpoint DPI tears down
-	// mid-session leaves a Connected light over a dark tunnel — the exact
-	// "shows connected but every page fails" state this client must never
-	// show. Three misses in a row (≥6s, and each probe already waits 8s on
-	// a hanging tunnel) is death; one slow answer must not trip it.
-	tunnelFails := 0
-	const tunnelFailLimit = 3
 	for {
 		select {
 		case <-u.ctx.Done():
@@ -1619,287 +1475,43 @@ func (u *natUI) statusLoop() {
 		if err != nil {
 			st = clientState{}
 		}
-		// The proxy-blocked banner names the usual suspect once, off the GUI
-		// thread; the result outlives the loop variable.
-		if st.ProxyWarn != "" && !u.m.blockerChecked {
-			u.m.blockerChecked = true
-			blocker = core.DetectProxyBlocker()
+		ready := st.Connected && st.APIPort > 0 && core.ControllerReady(st.APIPort)
+		if !ready {
+			st.Connected = false
 		}
-		var exIP, exIPv6, cc, colo, city string
-		var lat int64 = -1
-		var up, down int64 = -1, -1
-		if st.Connected {
-			// Start from the persisted values and only override with fields the
-			// probe actually returned: a CN egress gets 403/empty JSON from
-			// speed.cloudflare.com/meta, and blanking the country/colo that the
-			// connect itself verified makes them flicker off right after
-			// "Connected" appears.
-			exIP, exIPv6, cc, colo, city = st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity
-			if st.OpenVPNMode && st.OpenVPNNode != nil {
-				// The relay is the egress; the carrier's WARP country is not.
-				// Older sessions saved that carrier country into Country, so
-				// the node's ISO code is the only trustworthy flag source.
-				if ncc := strings.ToUpper(st.OpenVPNNode.CountryShort); ncc != "" {
-					cc = ncc
-				}
-				colo, city = "", ""
-			}
-			if probe, perr := fetchSessionProbe(st.MixedPort, st.Family); perr == nil {
-				tunnelFails = 0
-				if probe.ExitIP != "" {
-					exIP = probe.ExitIP
-				}
-				if probe.ExitIPv6 != "" {
-					exIPv6 = probe.ExitIPv6
-				}
-				if probe.Country != "" {
-					cc = probe.Country
-				}
-				if probe.Colo != "" {
-					colo = probe.Colo
-				}
-				if probe.NodeCity != "" {
-					city = probe.NodeCity
-				}
-			} else {
-				tunnelFails++
-			}
-			if cc == "" && exIP != "" && !st.OpenVPNMode {
-				cc = lookupCountryMMDB(exIP)
-			}
-			if cc == "" && st.PsiphonMode && st.PsiphonRegion != "" {
-				cc = st.PsiphonRegion
-			}
-			delayGroup := "WARP"
-			switch {
-			case st.OpenVPNMode:
-				delayGroup = mihomoOpenVPNGroup
-			case st.PsiphonMode:
-				delayGroup = mihomoExitGroup
-			case st.Proto == "subscription":
-				delayGroup = subExitGroup
-			}
-			if d, err := core.ProxyDelay(st.APIPort, delayGroup, "http://www.gstatic.com/generate_204"); err == nil {
-				lat = d
-			}
-			// The live rate comes from differencing the core's cumulative
-			// counters between two polls; see rateFromTotals for why the
-			// per-event "up"/"down" field must not be painted as a rate.
-			if upT, downT, tErr := core.TrafficTotals(st.APIPort); tErr == nil {
+		// Older state files may contain previously queried public exit data; do not
+		// keep presenting it as current. New sessions leave these fields empty.
+		st.ExitIP, st.ExitIPv6 = "", ""
+		up, down := int64(0), int64(0)
+		if ready {
+			if upT, downT, terr := core.TrafficTotals(st.APIPort); terr == nil {
 				up, down = u.m.rateFromTotals(upT, downT, time.Now())
 			}
-			// Ownership decides who is allowed to repair, and it is decided by
-			// the claim: this GUI only gets it when nobody else holds it -
-			// which in practice means the detached guard from a CLI connect
-			// keeps the job it already has, and this window stays a watcher.
-			// Only a session with no living owner (the guard killed outright,
-			// then no process caught it) leaves the claim free for this tick.
-			// "Auto repair" is the user's switch over all of this: off means the
-			// session is left alone, and this window does not even claim it, so
-			// nobody else stands aside for a window that has opted out.
-			ownsHealth := false
-			if u.m.set.AutoRepair {
-				ownsHealth = claimHealthOwner(os.Getpid())
-			}
-
-			// Tunnel death: the state says Connected but the data plane has
-			// not answered three probes in a row. Repair it first - rotate to
-			// another cached endpoint - and only stop when nothing left can
-			// carry traffic. Disconnecting used to be the first move, which
-			// put every repair on the user as another click, and the same dead
-			// endpoint answered that click because only a failing verify ever
-			// marked it dead. Never fires while a connect/disconnect/switch is
-			// in flight: those own the state. Never fires unowned either -
-			// another process already owns repair, and doing it anyway is how
-			// two schedules end up killing each other's cores.
-			if tunnelFails >= tunnelFailLimit && ownsHealth && !u.m.working && !u.m.connecting && u.repairing.CompareAndSwap(false, true) {
-				tunnelFails = 0
-				openvpnSession := st.OpenVPNMode
-				u.sync(func() {
-					if openvpnSession {
-						u.addLog("数据面无响应（VPN Gate 出口失效）：正在更换出口节点…", true)
-					} else {
-						u.addLog("数据面无响应（端点已失效）：正在自动切换到备用端点…", true)
-					}
-				})
-				go func(st clientState) {
-					defer u.repairing.Store(false)
-					logf := func(s string) {
-						u.sync(func() { u.addLog(s, false) })
-					}
-					var (
-						newState clientState
-						ok       bool
-					)
-					if st.OpenVPNMode {
-						// Relay first: a VPN Gate node churns far faster than the
-						// WARP underlay, and rotating the underlay would silently
-						// drop the exit the user chose.
-						newState, ok = repairOpenVPNOnce(u.ctx, st, logf)
-					} else {
-						opts := optionsFromState(st)
-						tried := map[string]bool{}
-						newState, ok = repairOnce(u.ctx, opts, st.Endpoint, tried, logf)
-						if !ok {
-							// Every cached candidate failed too: the cache is
-							// stale as a whole. One fresh scan, then admit defeat.
-							logf("缓存端点全部失活，重新扫描…")
-							opts.scanNow = true
-							newState, ok = repairOnce(u.ctx, opts, st.Endpoint, tried, logf)
-						}
-					}
-					if ok {
-						u.sync(func() {
-							u.stateEpoch.Add(1)
-							u.m.status = newState
-							u.m.connected = true
-							u.addLog("已自动恢复：新端点 "+newState.Endpoint, false)
-							u.invalidate()
-						})
-						return
-					}
-					giveUp(logf)
-					u.sync(func() {
-						u.stateEpoch.Add(1)
-						u.m.connected = false
-						u.m.connecting = false
-						u.m.working = false
-						if st2, lerr := loadState(); lerr == nil {
-							u.m.status = st2
-						}
-						u.addLog("隧道已断开：代理已恢复、核心已停止。请重新点击连接", true)
-						u.invalidate()
-					})
-				}(st)
-			}
-		} else {
-			tunnelFails = 0
-			// Idle: the tiles show the machine itself. Latency is a direct
-			// TCP handshake; the public geo probe is throttled once it has an
-			// answer (every 15th tick ≈ 30s) but retries briskly until the
-			// first success, so a failed first lookup does not blank the tile
-			// for half a minute.
-			lat = directLatency()
-			interval := 15
-			if lip == "" {
-				interval = 3
-			}
-			if localTick%interval == 1 {
-				if ip, cc, city, err := fetchLocalProbe(); err == nil {
-					lip, lcc, lcity = ip, cc, city
-				}
-			}
-			localTick++
 		}
+		localLAN := localLanIP()
 		u.sync(func() {
 			if u.stateEpoch.Load() != epoch {
-				// A connect/disconnect/repair landed while this tick was
-				// probing; its snapshot is older than the state already shown.
 				return
 			}
-			// Persist a CONFIRMED exit once, for every mode (not just
-			// OpenVPN). Otherwise each tick re-reads the WARP carrier's US
-			// from state.json, a successful probe paints GB, and the next
-			// failed probe falls back to US — the US/GB flicker.
-			if st.Connected && ((cc != "" && st.Country != cc) || (exIPv6 != "" && st.ExitIPv6 != exIPv6)) {
-				st.Country, st.Colo, st.NodeCity, st.ExitIP, st.ExitIPv6 = cc, colo, city, exIP, exIPv6
-				_ = saveState(st)
-			}
-			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = exIP, exIPv6, cc, colo, city
 			u.m.status = st
-			u.m.proxyBlocker = blocker
-			// Keep watching the host proxy for the whole session. Another client
-			// (v2rayN rewrites WinINET on its own timer) can take it away minutes
-			// after connect; the tunnel stays up, the window keeps saying 已连接,
-			// and every browser goes out directly — the user believes they are on
-			// Psiphon while their ISP sees the real address.
-			if u.m.connected && !st.TUN && !st.NoProxy && st.MixedPort > 0 {
-				if !core.SystemProxyEnabledAt(st.MixedPort) {
-					if !u.m.proxyLost {
-						u.m.proxyLost = true
-						u.addLog(trf("系统代理已被其它程序改动，当前流量可能未经过隧道（应为 127.0.0.1:%d）", st.MixedPort), true)
-					}
-				} else if u.m.proxyLost {
-					u.m.proxyLost = false
-					u.addLog(tr("系统代理已恢复，流量重新经过隧道"), false)
-				}
-			} else if u.m.proxyLost {
-				u.m.proxyLost = false
-			}
-			// While an attempt is in flight the pipeline owns this flag. A poll
-			// that read state.json before the cancel landed must not flip the
-			// button back to "已连接" afterwards — that is the "cancelled, then
-			// suddenly connected" report.
 			if !u.m.connecting && !u.m.cancelling && !u.m.working {
-				u.m.connected = st.Connected
+				u.m.connected = ready
 			}
-			// Recompute on a slow cadence, not just when empty: a machine that
-			// gains a Docker/WSL adapter mid-session would otherwise keep
-			// advertising a 172.x address that no phone can reach, and a Wi-Fi
-			// switch changes the answer too. Enumerating adapters is a few
-			// hundred microseconds, so every 30s is free.
-			if u.m.localLan == "" || localTick%15 == 0 {
-				if ip := localLanIP(); ip != "" {
-					u.m.localLan = ip
+			u.m.uploadBps, u.m.downloadBps = up, down
+			if localLAN != "" {
+				u.m.localLan = localLAN
+			}
+			if u.m.connected && !st.TUN && !st.NoProxy && st.MixedPort > 0 {
+				lost := !core.SystemProxyEnabledAt(st.MixedPort)
+				if lost && !u.m.proxyLost {
+					u.m.proxyLost = true
+					u.addLog(trf("系统代理已被其它程序改动；应为 127.0.0.1:%d", st.MixedPort), true)
+				} else if !lost && u.m.proxyLost {
+					u.m.proxyLost = false
+					u.addLog(tr("系统代理已恢复"), false)
 				}
-			}
-			// Periodic stale-proxy sweep. The startup heal runs while an orphan
-			// core from a killed session may still hold the port, so it sees a
-			// listener and backs off; that core then dies and the host proxy is
-			// left pointing at nothing. Re-checking once a minute while idle
-			// catches that window without ever touching a live session.
-			if time.Since(u.lastHealAt) > time.Minute &&
-				!u.m.connected && !u.m.connecting && !u.m.working {
-				u.lastHealAt = time.Now()
-				port := u.m.set.MixedPort
-				go func() {
-					if healProxyIfStale(port) {
-						u.sync(func() {
-							u.addLog(trf("已清理残留的系统代理（127.0.0.1:%d，端口已无监听）", port), false)
-						})
-					}
-				}()
-			}
-			if lip != "" {
-				u.m.localIP, u.m.localCC, u.m.localCity = lip, lcc, lcity
-			}
-			if lat >= 0 {
-				u.m.latency = lat
-				u.m.samples = append(u.m.samples, lat)
-				if len(u.m.samples) > 120 {
-					u.m.samples = u.m.samples[len(u.m.samples)-120:]
-				}
-			}
-			if up >= 0 && down >= 0 {
-				u.m.upRates = append(u.m.upRates, up)
-				u.m.downRates = append(u.m.downRates, down)
-				if len(u.m.upRates) > 120 {
-					u.m.upRates = u.m.upRates[len(u.m.upRates)-120:]
-				}
-				if len(u.m.downRates) > 120 {
-					u.m.downRates = u.m.downRates[len(u.m.downRates)-120:]
-				}
-				if up > u.m.peakUp {
-					u.m.peakUp = up
-				}
-				if down > u.m.peakDown {
-					u.m.peakDown = down
-				}
-			}
-			if !st.Connected && (len(u.m.upRates) > 0 || len(u.m.downRates) > 0 || !u.m.trafficAt.IsZero()) {
-				u.m.upRates, u.m.downRates = nil, nil
-				u.m.peakUp, u.m.peakDown = 0, 0
-				u.m.sessionUp, u.m.sessionDown = 0, 0
-				u.m.trafficUp, u.m.trafficDown, u.m.trafficAt = 0, 0, time.Time{}
-				u.m.shareBytes = [5]int64{}
-				u.m.shareTotal = 0
-			}
-			// Never clobber the busy flag while a connect/disconnect is in
-			// flight: first-use connects spend minutes scanning, and wiping
-			// the spinner every poll made the button look dead and allowed
-			// double-clicks to start overlapping connects.
-			if !st.Connected && !u.m.working {
-				u.m.connecting = false
+			} else {
+				u.m.proxyLost = false
 			}
 			u.invalidate()
 		})
@@ -2582,9 +2194,9 @@ func coreMissingHint(dir, bin string) string {
 		return tr("内核缺失：当前目录下没有 core 文件夹。请解压整个压缩包后再运行 xehn.exe（不要只把 exe 单独拿出来）。")
 	}
 	if fi, err := os.Stat(bin); err == nil && fi.Size() == 0 {
-		return tr("内核文件 core\\mihomo.exe 是 0 字节（下载或解压中断），请删掉它后用底栏「核心」按钮重新下载。")
+		return tr("内核文件 core\\mihomo.exe 是 0 字节（下载或解压中断），请删掉它后重试连接以自动获取核心。")
 	}
-	return tr("内核缺失：core\\mihomo.exe 不存在。多数情况是被杀毒软件隔离，请把 XEHN 目录加入白名单后，用底栏「核心」按钮重新下载。")
+	return tr("内核缺失：core\\mihomo.exe 不存在。多数情况是被杀毒软件隔离，请把 XEHN 目录加入白名单后重试连接以自动获取核心。")
 }
 
 func (u *natUI) probeCore() {
@@ -2612,7 +2224,7 @@ func (u *natUI) probeCore() {
 			u.addLog("Core 能力探测失败: "+perr.Error(), true)
 			// A file that exists but cannot be executed is almost always a
 			// security product or Smart App Control, not a broken download.
-			// Give the exact recovery steps instead of the generic "请升级核心".
+			// Give the exact recovery steps instead of a generic compatibility hint.
 			u.addLog(tr("核心文件存在却无法运行时：请把 XEHN 目录加入杀毒软件白名单；右键 xehn.exe 与 core\\mihomo.exe → 属性 → 勾选「解除锁定」；Windows 安全中心检查「智能应用控制」是否拦截。完成后重启程序"), true)
 		} else {
 			var ok []string
@@ -2801,7 +2413,7 @@ func (u *natUI) action(id string) {
 			// Capability gate: never switch to (let alone render) a protocol
 			// the installed core cannot parse — say so instead.
 			if !u.protoOK(p) {
-				u.addLog(trf("当前 Core 不支持 %s 协议，请升级 Core（Mihomo 官方最新版）", protoLabel(p)), true)
+				u.addLog(trf("当前 Core 不支持 %s 协议，请使用支持该协议的 Mihomo 核心", protoLabel(p)), true)
 				return
 			}
 			m.proto = p
@@ -3151,8 +2763,6 @@ func (u *natUI) action(id string) {
 		m.pin = strings.TrimPrefix(id, "row:")
 		u.mutateSettings(func(s *clientSettings) { s.Pin = m.pin })
 		u.invalidate()
-	case id == "core":
-		u.doCore()
 	case id == "rescannow":
 		// In subscription mode the refresh button belongs to the node list on
 		// screen: re-download the subscriptions. Sweeping WARP endpoints there
@@ -3180,7 +2790,7 @@ func (u *natUI) action(id string) {
 		}
 		u.invalidate()
 	default:
-		// Page switcher, settings, about and update: all defined in
+		// Page switcher, settings and about: all defined in
 		// gui_pages_windows.go, keyed by their id prefix.
 		u.actionPages(id)
 	}
@@ -3189,13 +2799,6 @@ func (u *natUI) action(id string) {
 func (u *natUI) doConnect() {
 	m := u.m
 	if m.connecting || m.working {
-		return
-	}
-	// The stop list is the one thing that outranks the button: a stopped code
-	// explains itself instead of starting a pipeline that would fail anyway.
-	if m.control.Stopped {
-		u.addLog(tr("远程控制：客户端已停用，无法连接"), true)
-		u.controlStoppedDialog()
 		return
 	}
 	// TUN without admin cannot work, and the pipeline's own refusal is a single
@@ -3563,168 +3166,8 @@ func (u *natUI) reconnectForPreset() {
 	u.invalidate()
 }
 
-func (u *natUI) doCore() {
-	if u.m.coreBusy {
-		return
-	}
-	if u.m.connected || u.m.working || u.m.connecting {
-		u.addLog(tr("升级内核前请先断开连接"), true)
-		return
-	}
-	dir, err := coreDir()
-	if err != nil {
-		u.addLog(err.Error(), true)
-		return
-	}
-	u.m.coreBusy = true
-	u.addLog(tr("检查内核更新…"), false)
-	u.invalidate()
-	go func() {
-		oldVer, newVer, uerr := core.UpgradeBinary(u.ctx, dir, func(line string) {
-			u.sync(func() { u.addLog(line, false) })
-		})
-		u.sync(func() {
-			u.m.coreBusy = false
-			switch {
-			case uerr != nil:
-				u.addLog(tr("内核升级失败: ")+uerr.Error(), true)
-			case oldVer == newVer:
-				u.addLog(trf("内核已是最新（%s）", orEmpty(newVer, tr("未知"))), false)
-			default:
-				u.addLog(trf("内核已升级：%s → %s", orEmpty(oldVer, tr("未知")), newVer), false)
-			}
-			u.refreshCoreCard(dir)
-			u.invalidate()
-		})
-		if uerr == nil {
-			// The binary may have been replaced at the same path: drop the
-			// cached probe result and re-ask the new core what it supports.
-			resetCoreCapabilityCache()
-			go u.probeCore()
-		}
-	}()
-}
-
-// startGeoAutoUpdate runs the periodic ruleset refresh in the background.
-//
-// The check asks the publisher for its current revision with a HEAD request and
-// only downloads when that differs from what is installed, so the usual launch
-// pays two headers and nothing else. It is deliberately silent unless something
-// changed: a log line every three days saying "no update" trains the user to
-// ignore the panel, while a line saying "更新了 4.1 MB" tells them why the split
-// got better.
-//
-// Ordering matters. The first pass waits for startup to settle — probing the
-// core and checking for a client update already run then — and every later pass
-// waits a full interval. A check that fails leaves the databases untouched and
-// simply returns; the next interval tries again.
-func (u *natUI) startGeoAutoUpdate() {
-	if !geoDataReady() {
-		// Bootstrap is the user's click (or the first 绕过大陆 selection). An
-		// automatic 13 MB download on a fresh install would race that and
-		// double-fetch; also there is nothing to keep fresh yet.
-		return
-	}
-	go func() {
-		// Parse the databases before anything else. A truncated geoip.metadb
-		// passes the size check and then matches nothing, so the split keeps
-		// "working" for domains while every mainland IP takes the exit — and the
-		// country tile has nothing to show. Repairing it here (rather than
-		// leaving it to the next manual 更新规则) is what makes a bad download
-		// self-healing instead of a support ticket.
-		dir, derr := coreDir()
-		if derr == nil {
-			validateGeoOnStart()
-			if !geoIPTrusted.Load() {
-				u.sync(func() { u.addLog(tr("规则数据损坏，正在自动修复…"), true) })
-				if _, rerr := core.EnsureGeoDataFreshVia(u.ctx, dir, true, geoProxyAddr(), func(line string) {
-					u.sync(func() { u.addLog(line, false) })
-				}); rerr != nil {
-					u.sync(func() {
-						u.addLog(tr("规则自动修复失败，本次分流只用域名规则: ")+rerr.Error(), true)
-						if errors.Is(rerr, core.ErrGeoNoRoute) {
-							u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
-						}
-					})
-				} else {
-					validateGeoOnStart()
-					if geoIPTrusted.Load() {
-						u.sync(func() {
-							u.addLog(tr("规则数据已修复"), false)
-							if u.m.connected && !u.m.working && !u.m.connecting {
-								u.reconnectForPreset()
-							}
-						})
-					}
-				}
-			}
-		}
-		// Let the connect path and the other startup probes take the network
-		// first. This is not on any user-visible critical path.
-		select {
-		case <-u.ctx.Done():
-			return
-		case <-time.After(2 * time.Minute):
-		}
-		for {
-			dir, derr := coreDir()
-			if derr != nil {
-				return
-			}
-			if core.GeoAutoCheckDue(dir) {
-				// Never swap the databases out from under a live session.
-				//
-				// mihomo loads geosite/geoip into memory (memconservative) and
-				// keeps them for the life of the process; replacing the files
-				// underneath it is what produced the "connected, then the data
-				// plane blips and reconnects itself" report at 03:50 on 1.1.56 —
-				// the refresh landed at 03:46 while the session was up. Checking
-				// is free; the install waits for a moment when nothing is
-				// reading them.
-				busy := false
-				u.sync(func() { busy = u.m.connected || u.m.working || u.m.connecting })
-				if busy {
-					u.sync(func() { u.addLog(tr("规则自动更新：会话进行中，本次只检查不替换"), false) })
-				} else {
-					changed, uerr := core.EnsureGeoDataFreshVia(u.ctx, dir, false, geoProxyAddr(), func(line string) {
-						// Only the lines that mean "something happened" reach the
-						// panel; the per-file progress lines would bury them.
-						if strings.Contains(line, "完成") || strings.Contains(line, "已是最新") ||
-							strings.Contains(line, "检查失败") {
-							u.sync(func() { u.addLog(line, false) })
-						}
-					})
-					if uerr != nil && u.ctx.Err() == nil {
-						u.sync(func() {
-							u.addLog(tr("规则自动更新失败，保留现有数据: ")+uerr.Error(), true)
-							if errors.Is(uerr, core.ErrGeoNoRoute) {
-								u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
-							}
-						})
-					}
-					if changed && u.ctx.Err() == nil {
-						// A preset change only reaches the core on reconnect, and
-						// the new ruleset is exactly what the split relies on.
-						u.sync(func() {
-							u.addLog(tr("分流规则已更新，重连后生效"), false)
-						})
-					}
-				}
-			}
-			select {
-			case <-u.ctx.Done():
-				return
-			case <-time.After(core.GeoAutoCheckInterval):
-			}
-		}
-	}()
-}
-
 const coreLogMaxBytes = 20 << 20
 
-// openCoreLog appends to core.log, rotating once it passes 20 MB. One previous
-// file is kept as core.log.1. The panel is the live view; this is the evidence
-// file that survives the panel's trim and the app's exit.
 func openCoreLog(path string) *os.File {
 	if path == "" {
 		return nil
@@ -3784,7 +3227,7 @@ func (u *natUI) onKey(k walk.Key) {
 }
 
 // onChar feeds one composed character into the modal's field. WM_CHAR already
-// filtered control codes, so anything arriving here is text.
+// filtered control characters, so anything arriving here is text.
 func (u *natUI) onChar(r rune) {
 	if u.m.topOverlay() == nil {
 		return
@@ -4380,68 +3823,6 @@ func speedText(bps int64) string {
 // tried direct AND through the WinINET system proxy, because on exactly the
 // networks this client exists for direct egress is what is broken — while the
 // user's other tooling already talks through a local proxy.
-func fetchLocalProbe() (ip, cc, city string, err error) {
-	var lastErr error
-	for _, url := range []string{
-		"https://speed.cloudflare.com/meta",
-		"http://ip-api.com/json/?fields=query,countryCode,country,city&lang=zh-CN",
-	} {
-		for _, client := range localProbeClients() {
-			var r struct {
-				// cloudflare meta
-				ClientIP string `json:"clientIp"`
-				Country  string `json:"country"`
-				City     string `json:"city"`
-				Colo     struct {
-					City string `json:"city"`
-				} `json:"colo"`
-				// ip-api
-				Query       string `json:"query"`
-				CountryCode string `json:"countryCode"`
-			}
-			req, err := http.NewRequest(http.MethodGet, url, nil)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			// Same as fetchMeta: /meta answers 403 (or {}) without a Referer,
-			// so the CF source in this idle probe was always dead and the tile
-			// only ever got its country from the ip-api fallback.
-			if strings.HasPrefix(url, "https://speed.cloudflare.com") {
-				req.Header.Set("Referer", metaReferer)
-			}
-			resp, err := client.Do(req)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			body := make([]byte, 8192)
-			n, _ := resp.Body.Read(body)
-			resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				lastErr = fmt.Errorf("local probe: HTTP %d", resp.StatusCode)
-				continue
-			}
-			if err := json.Unmarshal(body[:n], &r); err != nil {
-				lastErr = err
-				continue
-			}
-			ip, cc := r.ClientIP, r.Country
-			if ip == "" {
-				ip, cc = r.Query, r.CountryCode
-			}
-			if r.City == "" {
-				r.City = r.Colo.City
-			}
-			if ip == "" {
-				lastErr = fmt.Errorf("local probe: no ip in reply")
-				continue
-			}
-			return strings.TrimSpace(ip), cc, r.City, nil
-		}
-	}
-	return "", "", "", lastErr
-}
 
 // localProbeClients is the transport set for the idle-state geo probe: direct
 // (with env-proxy support) plus the WinINET system proxy when one is enabled.
@@ -4455,41 +3836,6 @@ var (
 	probeClientMu sync.Mutex
 	probeClients  = map[string]*http.Client{}
 )
-
-func probeClientFor(proxyURL string) *http.Client {
-	probeClientMu.Lock()
-	defer probeClientMu.Unlock()
-	if c, ok := probeClients[proxyURL]; ok {
-		return c
-	}
-	t := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	if proxyURL != "" {
-		if pu, err := url.Parse(proxyURL); err == nil {
-			t.Proxy = http.ProxyURL(pu)
-		}
-	}
-	c := &http.Client{Timeout: 6 * time.Second, Transport: t}
-	probeClients[proxyURL] = c
-	return c
-}
-
-func localProbeClients() []*http.Client {
-	clients := []*http.Client{probeClientFor("")}
-	k, err := registry.OpenKey(registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
-	if err == nil {
-		defer k.Close()
-		en, _, _ := k.GetIntegerValue("ProxyEnable")
-		srv, _, _ := k.GetStringValue("ProxyServer")
-		if en == 1 && srv != "" {
-			if !strings.Contains(srv, "://") {
-				srv = "http://" + srv
-			}
-			clients = append(clients, probeClientFor(srv))
-		}
-	}
-	return clients
-}
 
 // directLatency times a plain TCP handshake: the idle-state stand-in for the
 // tunnel delay the status loop measures through mihomo. AliDNS first (it
@@ -4505,18 +3851,6 @@ func localProbeClients() []*http.Client {
 // moment the session went live. The secondary address is the same anycast
 // service, is already allowed DIRECT for our own DoH, and is not on the block
 // list, so the probe measures something instead of arguing with a firewall.
-func directLatency() int64 {
-	for _, addr := range []string{"223.6.6.6:443", "1.1.1.1:443"} {
-		start := time.Now()
-		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
-		if err != nil {
-			continue
-		}
-		_ = conn.Close()
-		return time.Since(start).Milliseconds()
-	}
-	return 0
-}
 
 // localLanIP returns the machine's LAN address (UDP connect does not send a
 // packet, it just resolves the outbound route).
@@ -4993,28 +4327,28 @@ func defaultFontSpecs(u *natUI) []fontSpec {
 		return v
 	}
 	return []fontSpec{
-		{&u.f.f8, uiFont, pt(11), 0},                  // caption / hint
-		{&u.f.f9, uiFont, pt(12.5), 0},                // label, list text
-		{&u.f.f10, uiFont, pt(13.5), 0},               // body
-		{&u.f.f10b, uiFont, pt(13.5), walk.FontBold},  // body, emphasised
-		{&u.f.f11b, uiFont, pt(14.5), walk.FontBold},  // card title
-		{&u.f.f12b, uiFont, pt(15), walk.FontBold},    // stat value, tab
-		{&u.f.f12, uiFont, pt(12.5), 0},               // small
-		{&u.f.f13, uiFont, pt(13), 0},                 // sidebar status
-		{&u.f.f13b, uiFont, pt(15), walk.FontBold},    // brand, button word
-		{&u.f.f14, uiFont, pt(15), 0},                 // list row name
-		{&u.f.f15, uiFont, pt(17), 0},                 // nav labels
-		{&u.f.f15b, uiFont, pt(20), walk.FontBold},    // page title
-		{&u.f.f16b, uiFont, pt(17), walk.FontBold},    // sidebar item
-		{&u.f.f17, uiFont, pt(17), 0},                 // node table rows
-		{&u.f.f17b, uiFont, pt(19), walk.FontBold},    // big value (IP, rate, ms)
-		{&u.f.f18b, uiFont, pt(20), walk.FontBold},    // display
-		{&u.f.f22b, uiFont, pt(22), walk.FontBold},    // display, large
-		{&u.f.f25b, uiFont, pt(26), walk.FontBold},    // hero
-		{&u.f.f30b, uiFont, pt(30), walk.FontBold},    // hero, large
-		{&u.f.fmono, "Consolas", pt(12), 0},           // small mono
-		{&u.f.fmonoM, "Consolas", pt(12.5), 0},        // log rows, latency
-		{&u.f.fmonoL, "Consolas", pt(16), 0},          // session clock
-		{&u.f.fmonoV, "Consolas", pt(19), 0},          // IP / ms / rates
-}
+		{&u.f.f8, uiFont, pt(11), 0},                 // caption / hint
+		{&u.f.f9, uiFont, pt(12.5), 0},               // label, list text
+		{&u.f.f10, uiFont, pt(13.5), 0},              // body
+		{&u.f.f10b, uiFont, pt(13.5), walk.FontBold}, // body, emphasised
+		{&u.f.f11b, uiFont, pt(14.5), walk.FontBold}, // card title
+		{&u.f.f12b, uiFont, pt(15), walk.FontBold},   // stat value, tab
+		{&u.f.f12, uiFont, pt(12.5), 0},              // small
+		{&u.f.f13, uiFont, pt(13), 0},                // sidebar status
+		{&u.f.f13b, uiFont, pt(15), walk.FontBold},   // brand, button word
+		{&u.f.f14, uiFont, pt(15), 0},                // list row name
+		{&u.f.f15, uiFont, pt(17), 0},                // nav labels
+		{&u.f.f15b, uiFont, pt(20), walk.FontBold},   // page title
+		{&u.f.f16b, uiFont, pt(17), walk.FontBold},   // sidebar item
+		{&u.f.f17, uiFont, pt(17), 0},                // node table rows
+		{&u.f.f17b, uiFont, pt(19), walk.FontBold},   // big value (IP, rate, ms)
+		{&u.f.f18b, uiFont, pt(20), walk.FontBold},   // display
+		{&u.f.f22b, uiFont, pt(22), walk.FontBold},   // display, large
+		{&u.f.f25b, uiFont, pt(26), walk.FontBold},   // hero
+		{&u.f.f30b, uiFont, pt(30), walk.FontBold},   // hero, large
+		{&u.f.fmono, "Consolas", pt(12), 0},          // small mono
+		{&u.f.fmonoM, "Consolas", pt(12.5), 0},       // log rows, latency
+		{&u.f.fmonoL, "Consolas", pt(16), 0},         // session clock
+		{&u.f.fmonoV, "Consolas", pt(19), 0},         // IP / ms / rates
+	}
 }

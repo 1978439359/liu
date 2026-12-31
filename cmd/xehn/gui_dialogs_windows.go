@@ -396,127 +396,6 @@ func (u *natUI) confirmNative(title, question string) bool {
 	return dlg.Run() == walk.DlgCmdOK
 }
 
-// infoDialog is the app's one-button notice: a headline, a few short lines and
-// a single acknowledgement. Lines are kept short on purpose — walk labels do
-// not wrap, so a long paragraph would be clipped rather than reflowed.
-func (u *natUI) infoDialog(title, headline string, lines []string) {
-	body := make([]string, 0, len(lines)+2)
-	if headline != "" {
-		body = append(body, headline)
-	}
-	for _, ln := range lines {
-		body = append(body, ln)
-	}
-	// A notice has one acknowledgement and no cancel: Escape accepts, because
-	// there is nothing to decline.
-	u.runOverlayModal(&overlay{
-		kind:   ovNotice,
-		title:  title,
-		body:   body,
-		okText: tr("我已知晓"),
-	})
-}
-
-func (u *natUI) infoDialogNative(title, headline string, lines []string) {
-	dlg, err := walk.NewDialogWithFixedSize(u.mw)
-	if err != nil {
-		u.addLog(tr("打开对话框失败")+": "+err.Error(), true)
-		return
-	}
-	bg, _ := walk.NewSolidColorBrush(dialogSurface())
-	if bg != nil {
-		dlg.SetBackground(bg)
-	}
-	icon := styleDialog(dlg)
-	defer func() {
-		dlg.Dispose()
-		if icon != nil {
-			icon.Dispose()
-		}
-		if bg != nil {
-			bg.Dispose()
-		}
-	}()
-	dlg.SetTitle(title)
-
-	vbox := walk.NewVBoxLayout()
-	_ = vbox.SetMargins(walk.Margins{HNear: 24, VNear: 18, HFar: 24, VFar: 16})
-	_ = vbox.SetSpacing(8)
-	if err := dlg.SetLayout(vbox); err != nil {
-		return
-	}
-
-	if headline != "" {
-		if lbl, lerr := walk.NewLabel(dlg); lerr == nil {
-			_ = lbl.SetText(headline)
-			_ = lbl.SetMinMaxSize(walk.Size{Width: 460}, walk.Size{Width: 460})
-		}
-	}
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if lbl, lerr := walk.NewLabel(dlg); lerr == nil {
-			_ = lbl.SetText(line)
-			_ = lbl.SetMinMaxSize(walk.Size{Width: 460}, walk.Size{Width: 460})
-			lbl.SetTextColor(rx(96, 104, 120))
-		}
-	}
-
-	row, err := walk.NewComposite(dlg)
-	if err != nil {
-		return
-	}
-	hbox := walk.NewHBoxLayout()
-	_ = hbox.SetMargins(walk.Margins{})
-	_ = hbox.SetSpacing(8)
-	_ = row.SetLayout(hbox)
-	if sp, serr := walk.NewHSpacer(row); serr == nil {
-		_ = sp
-	}
-	ok, err := walk.NewPushButton(row)
-	if err != nil {
-		return
-	}
-	_ = ok.SetText(tr("我已知晓"))
-	_ = ok.SetMinMaxSize(walk.Size{Width: 92, Height: 30}, walk.Size{Width: 92, Height: 30})
-	_ = dlg.SetDefaultButton(ok)
-	_ = dlg.SetCancelButton(ok)
-	ok.Clicked().Attach(func() { dlg.Accept() })
-
-	dlg.Run()
-}
-
-// showStartupNotice is the licence reminder every launch opens with: the
-// project is free and open source, and selling it is not allowed.
-func (u *natUI) showStartupNotice() {
-	u.infoDialog(tr("使用须知"), tr("本软件开源免费，仅供学习交流使用，禁止售卖！"), []string{
-		tr("本程序只在你自己的设备上配置一条加密隧道，"),
-		tr("不提供、不代理任何服务器资源，请遵守当地法律法规。"),
-		"",
-		tr("如果你是通过付费渠道拿到本软件的，说明你被骗了；"),
-		tr("请到项目主页免费下载：") + shortURL(repoURL),
-	})
-}
-
-// controlStoppedDialog explains a remote stop: what happened, which code this
-// install reports, and where to ask about it.
-func (u *natUI) controlStoppedDialog() {
-	msg := strings.TrimSpace(u.m.control.Message)
-	if msg == "" {
-		msg = defaultStopMessage
-	}
-	u.infoDialog(tr("客户端已停用"), msg, []string{
-		tr("控制码：") + u.m.set.ControlCode,
-		tr("如有疑问，请到项目主页反馈：") + shortURL(repoIssuesURL),
-	})
-}
-
-// ---------------------------------------------------------------------------
-// Shell helpers
-// ---------------------------------------------------------------------------
-
-// openURL hands a URL to the shell's default handler.
 func openURL(url string) {
 	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 }
@@ -673,15 +552,14 @@ func (u *natUI) mutateSettings(fn func(*clientSettings)) {
 // user's own content.
 //
 // What it deliberately keeps: subscriptions and imported nodes, the pinned
-// default node, the control code, the device/account files, and the port. Those
-// are either expensive to rebuild (a subscription needs the URL and a re-fetch,
-// a WARP account needs a re-registration) or outright unrecoverable (the
-// control code is derived and shown on no other screen the user can copy from).
+// default node, the device/account files, and the port. Those are expensive to
+// rebuild (a subscription needs the URL and a re-fetch, a WARP account needs a
+// re-registration).
 // A "reset" that silently dropped a working subscription would be a data-loss
 // bug wearing a preference's clothes.
 func (u *natUI) resetSettings() {
 	if !u.confirm(tr("恢复默认设置"),
-		tr("将把全部偏好恢复到出厂值（连接方式、端口、分流、开关）。订阅与已导入节点、默认节点、控制码会保留。")) {
+		tr("将把全部偏好恢复到出厂值（连接方式、端口、分流、开关）。订阅与已导入节点、默认节点会保留。")) {
 		return
 	}
 	old := u.m.set
@@ -694,7 +572,6 @@ func (u *natUI) resetSettings() {
 	d.SubAutoSelect = old.SubAutoSelect
 	d.Pin = old.Pin
 	d.Starred = old.Starred
-	d.ControlCode = old.ControlCode
 	d.Proto = old.Proto
 	d.OuterProto = old.OuterProto
 	d.InnerProto = old.InnerProto

@@ -6,25 +6,6 @@ import (
 	"testing"
 )
 
-func TestCompareVersions(t *testing.T) {
-	cases := []struct {
-		a, b string
-		want int
-	}{
-		{"v1.19.34", "1.19.33", 1},
-		{"1.19.33", "v1.19.33", 0},
-		{"1.19.9", "1.19.10", -1},
-		{"v1.20", "1.19.99", 1},
-		{"", "1.19.33", -1},
-		{"1.19.33", "", 1},
-	}
-	for _, tc := range cases {
-		if got := compareVersions(tc.a, tc.b); got != tc.want {
-			t.Errorf("compareVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
-		}
-	}
-}
-
 // TestMatchingAssetPrefersPlainBuild pins the asset order: mihomo publishes
 // several windows-amd64 builds per release and the GitHub API order is not a
 // preference order. The plain build must win over compatible/v2/v3/go1xx.

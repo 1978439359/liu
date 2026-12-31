@@ -61,7 +61,7 @@ func probePEMCredentials() (caPEM, certPEM, keyPEM string, err error) {
 // rots the moment the upstream adds or renames a field), each protocol is
 // probed by feeding the actual core a minimal, syntactically valid config of
 // exactly the shape connect would render and asking `mihomo -t` to validate
-// it. Exit 0 = supported; anything else = "please upgrade the core".
+// it. Exit 0 = supported; anything else = the current core cannot use it.
 
 // Deterministic throwaway key material: the probe only needs parseable keys,
 // never a tunnel that answers. base64(32 zero-ish bytes) is a valid WireGuard
@@ -189,8 +189,8 @@ func probeYAML(proto string) (string, error) {
 }
 
 // protoSupportedBy reports whether the core binary accepts this protocol's
-// config shape. Unknown probe errors count as unsupported: the caller shows
-// "please upgrade the core", which is the honest safe answer.
+// config shape. Unknown probe errors count as unsupported, which is the safe
+// answer when the core's capability cannot be established.
 func protoSupportedBy(bin, workDir, proto string) bool {
 	_, supported, _ := probeCoreCapabilities(bin, workDir)
 	if os.Getenv("WARP_PROBE_DEBUG") != "" {

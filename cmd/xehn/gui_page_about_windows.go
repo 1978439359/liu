@@ -4,28 +4,11 @@ package main
 
 import (
 	"math"
-	"strings"
 
 	"github.com/lxn/walk"
 )
 
-// shortURL is the address without the scheme: the whole string then fits a row's
-// sub line, and "github.com/…" still reads as a link.
-func shortURL(u string) string { return strings.TrimPrefix(u, "https://") }
-
-// About, matching the approved mock: a centred hero card (logo, name, version +
-// licence badges, one-line description, 检查更新), then two captioned groups of
-// icon rows — 更新 and 更多.
-//
-// The previous page was four dense "strip" cards with two-column field grids
-// plus a separate link card: fourteen facts of equal weight, which is why it read
-// as a spec sheet. This one answers three questions in order — what is this, is
-// it up to date, where do I go next — and the diagnostic and remote-control
-// facts moved to the log page's own actions, where a bug report is assembled.
-//
-// Everything here is real: the update rows drive the same upd:* actions as
-// before, the link rows open the same GitHub addresses, and the kernel row reads
-// the installed mihomo's own version.
+// About shows local application/core version information and diagnostics only.
 
 // aboutRow is one icon row inside a group.
 type aboutRow struct {
@@ -66,51 +49,17 @@ const (
 // aboutGroups is the page's single source of truth for its rows, so the layout
 // and the painting can never disagree about how many there are.
 func (u *natUI) aboutGroups() []aboutGroup {
-	// 更新: the client's own version, and the mihomo core underneath it.
-	updLabel := tr("检查更新")
-	updID := "upd:check"
-	if u.m.updAvail != "" {
-		updLabel = trf("更新到 v%s", u.m.updAvail)
-		updID = "upd:install"
-	}
-	updSub := tr("启动时检查新版本，发现后可直接安装")
-	switch {
-	case u.m.updBusy:
-		updSub = tr("正在检查…")
-	case u.m.updNote != "":
-		updSub = u.m.updNote
-	case u.m.updChecked:
-		updSub = trf("当前 v%s · 已是最新", shortVersion())
-	}
 	coreSub := tr("未探测")
 	if u.m.coreVersion != "" {
 		coreSub = "mihomo " + u.m.coreVersion + " · " + coreSizeText(u.m.coreSize)
 	}
-	update := aboutGroup{
-		caption: tr("更新"),
+	return []aboutGroup{{
+		caption: tr("本机信息"),
 		rows: []aboutRow{
-			{id: "", icon: "sync", label: tr("客户端更新"), sub: updSub,
-				actLabel: updLabel, primary: true, enabled: !u.m.updBusy},
-			{id: "upd:core", icon: "chip", label: tr("内核"), sub: coreSub,
-				actLabel: tr("升级内核"), enabled: !u.m.coreBusy && !u.m.connected},
+			{icon: "chip", label: tr("内核"), sub: coreSub},
+			{id: "about:copydiag", icon: "copy", label: tr("复制诊断信息"), sub: tr("版本、内核与本地连接状态"), enabled: true},
 		},
-	}
-	// The upd:check / upd:install id rides on the first row's button, which the
-	// painter reads from here rather than re-deriving.
-	update.rows[0].id = updID
-
-	// 更多: the four places a user actually goes, plus the licence text.
-	more := aboutGroup{
-		caption: tr("更多"),
-		rows: []aboutRow{
-			{id: "about:project", icon: "code", label: tr("项目"), sub: shortURL(repoURL), ext: true},
-			{id: "about:issues", icon: "send", label: tr("问题反馈"), sub: shortURL(repoIssuesURL), ext: true},
-			{id: "about:notices", icon: "link", label: tr("第三方声明"), sub: shortURL(repoNoticesURL), ext: true},
-			{id: "about:license", icon: "info", label: tr("开源许可"), sub: shortURL(repoLicenseURL), ext: true},
-			{id: "about:copydiag", icon: "copy", label: tr("复制诊断信息"), sub: tr("把版本、内核与连接状态复制到剪贴板"), enabled: true},
-		},
-	}
-	return []aboutGroup{update, more}
+	}}
 }
 
 // aboutContentH is the page's painted height, used to decide whether the last
@@ -145,7 +94,6 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 		u.m.aboutScroll = 0
 	}
 	off := float64(u.m.aboutScroll)
-
 	clipR := u.r(x, y, w, body)
 	startSpots := len(u.sp)
 	u.clipCanvas(c, clipR, func() {
@@ -155,14 +103,7 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 			cy += aboutGap
 			cy = u.paintAboutGroup(c, x, cy, w, g)
 		}
-
-		// Footer: the sentence the startup notice opens with, kept on the page so
-		// it is still there after the notice has been dismissed.
-		fy := cy + aboutGap + 4
-		u.txt(c, x+2, fy, w-4, 18,
-			tr("本软件开源免费，仅供学习交流使用，禁止售卖！"), u.f.f9, th.faint)
 	})
-	// A row scrolled above the body must not take clicks over the page header.
 	u.clipSpots(startSpots, clipR)
 	u.paintAboutScrollbar(c, off, float64(max), body)
 }
@@ -181,36 +122,16 @@ func (u *natUI) paintAboutHero(c *walk.Canvas, x, y, w float64) {
 	ny := top + logoH + 10
 	u.textC(c, productName, u.f.f18b, th.text, u.r(x, ny, w, 24))
 
-	// Badges: the running version in the accent, the licence as an outline.
+	// Show only this binary's local version/build stamp.
 	by := ny + 26
-	ver := shortVersion()
+	ver := versionWithBuild()
 	vw := float64(u.measure(c, ver, u.f.f8))/u.k + 22
-	lw := float64(u.measure(c, "GPL-3.0", u.f.f8))/u.k + 22
-	const bgap = 8.0
-	bx := cx - (vw+bgap+lw)/2
-	vr := u.r(bx, by, vw, 20)
+	vr := u.r(cx-vw/2, by, vw, 20)
 	u.fillRound(c, th.accent, vr, pillRad(20))
 	u.textC(c, ver, u.f.f8, th.accentText, vr)
-	lr := u.r(bx+vw+bgap, by, lw, 20)
-	u.strokeRound(c, th.line, lr, pillRad(20))
-	u.textC(c, "GPL-3.0", u.f.f8, th.faint, lr)
-
 	dy := by + 28
-	u.textC(c, tr("Windows 桌面客户端 · 基于 WARP / MASQUE 的隧道代理，简单易用，开源无广告。"),
+	u.textC(c, tr("Windows 桌面客户端 · 基于 WARP / MASQUE 的隧道代理。"),
 		u.f.f9, th.dim, u.r(x+30, dy, w-60, 20))
-
-	// Update button, centred under the description.
-	label := tr("检查更新")
-	id := "upd:check"
-	if u.m.updAvail != "" {
-		label = trf("更新到 v%s", u.m.updAvail)
-		id = "upd:install"
-	}
-	bw := float64(u.measure(c, label, u.f.f10))/u.k + 46
-	if bw < 118 {
-		bw = 118
-	}
-	u.headButton(c, cx-bw/2, dy+26, bw, 32, pageHeadAction{id, label, "sync", false, !u.m.updBusy})
 }
 
 // paintAboutGroup draws one captioned group and returns the y below it.

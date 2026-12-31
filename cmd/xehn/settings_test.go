@@ -141,8 +141,8 @@ func TestSettingsInternalized(t *testing.T) {
 	if s.MTU != 0 || s.TimeoutSec != 2 {
 		t.Errorf("mtu/timeout = %d/%d, want 0/2", s.MTU, s.TimeoutSec)
 	}
-	if s.Rescan || !s.AutoRepair {
-		t.Errorf("rescan/autoRepair = %t/%t, want false/true", s.Rescan, s.AutoRepair)
+	if s.Rescan {
+		t.Errorf("rescan = %t, want false", s.Rescan)
 	}
 	if s.DNSCustom != "" || s.DNSOff || !s.DNSLeak {
 		t.Errorf("dns = %q/off=%t/leak=%t, want empty/false/true", s.DNSCustom, s.DNSOff, s.DNSLeak)

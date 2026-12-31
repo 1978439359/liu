@@ -24,8 +24,6 @@
 
 XEHN is a Windows Cloudflare WARP client. It reuses [`vernette/warpscout`](https://github.com/vernette/warpscout) for endpoint scanning and runs mihomo for routing. Extract, run, and click Connect — the first run registers a fresh device account automatically.
 
-Free and open source, for learning and research only. Resale is prohibited.
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png" />
@@ -40,10 +38,10 @@ Free and open source, for learning and research only. Resale is prohibited.
 - Exits: optional Psiphon sidecar (concurrent region probing) and OpenVPN / VPN Gate (official API fetch, residential/datacenter classification, handshake and throughput probe, auto or pinned relay).
 - Subscriptions: import Clash YAML or share links as the front proxy; fetching and probing run through the active front.
 - Capture: WinINET system proxy by default with restore on exit; optional TUN mode (admin required, embedded wintun).
-- Routing & DNS: Global, Bypass CN, Blacklist, and Custom presets, auto-updating Geo files, DNS Guard, and IPv6 fail-closed handling.
+- Routing & DNS: Global, Bypass CN, Blacklist, and Custom presets, Geo rule support, DNS Guard, and IPv6 fail-closed handling.
 - UI: native `lxn/walk` canvas with no WebView; exit map, latency sorting, light/dark themes, Chinese/English switch, font scaling, and tray support.
 - Single binary for GUI and CLI: double-click launches the window, arguments run commands.
-- Decoupled `mihomo.exe` with in-app update checks and replacement.
+- `mihomo.exe` is stored separately; a missing core is provisioned automatically on the first connection.
 
 ## Download
 
@@ -90,10 +88,6 @@ go test -v -run TestMihomoAcceptsRenderedConfig ./cmd/xehn
 History and root-cause notes: [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
 </details>
-
-## Runtime notes
-
-Each install shows a machine-derived control code on the About page and checks [`control.json`](control.json) at startup and every 15 minutes (fail-open when unreachable, keeping the cached verdict).
 
 ## License
 

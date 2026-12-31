@@ -3,12 +3,9 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +16,7 @@ import (
 // actionPages routes every id that is not part of the connect pipeline (which
 // action() handles). The prefixes are the contract between a paint function and
 // this file: nav:, theme:, lang:, ruletab:, settab:, logtab:, mode:, node
-// filter/sort, star:, set:, about:, upd:, go:.
+// filter/sort, star:, set:, about:, go:.
 func (u *natUI) actionPages(id string) {
 	m := u.m
 	switch {
@@ -76,26 +73,6 @@ func (u *natUI) actionPages(id string) {
 		default:
 			u.invalidate()
 			return
-		}
-		// Bypass mainland is a ruleset over the geo databases; without them the
-		// core refuses the whole config. Rather than leaving the row inert, the
-		// click fetches the databases and applies the preset when they land.
-		if v == modeBypass {
-			if !geoDataReady() {
-				u.startGeoDownload()
-				return
-			}
-			// Size is not integrity: a truncated download passes GeoDataReady
-			// and still makes mihomo abort on geolocation-!cn. Validate before
-			// saving the preset, or the next connect dies in the core and looks
-			// like a TUN failure.
-			if dir, derr := coreDir(); derr == nil {
-				if verr := core.GeoDataValidCached(dir); verr != nil {
-					u.addLog(tr("Geo 数据损坏，开始重新下载修复…"), true)
-					u.startGeoDownload()
-					return
-				}
-			}
 		}
 		u.mutateSettings(func(s *clientSettings) { s.ProxyMode = v })
 		u.addLog(trf("规则预设已切换为「%s」", presetLabel(v)), false)
@@ -181,109 +158,7 @@ func (u *natUI) actionPages(id string) {
 		u.actionSetting(id)
 	case strings.HasPrefix(id, "about:"):
 		u.actionAbout(id)
-	case strings.HasPrefix(id, "upd:"):
-		u.actionUpdate(id)
 	}
-}
-
-// startUpdate downloads and installs the version the last check found. The
-// transfer runs off-thread; the swap and the restart come back to the GUI
-// thread, because closing the window from a worker would race the teardown.
-func (u *natUI) startUpdate() {
-	if u.m.updBusy || u.m.updAvail == "" {
-		return
-	}
-	u.m.updBusy = true
-	u.m.updNote = trf("正在下载 v%s…", u.m.updAvail)
-	u.invalidate()
-	go func() {
-		rel, err := fetchLatestRelease(u.ctx)
-		var staged string
-		if err == nil {
-			staged, err = downloadUpdate(u.ctx, rel, func(line string) {
-				u.sync(func() { u.addLog(line, false) })
-			})
-		}
-		u.sync(func() {
-			u.m.updBusy = false
-			if err != nil {
-				u.m.updNote = tr("更新失败")
-				u.addLog(tr("更新失败: ")+err.Error(), true)
-				u.invalidate()
-				u.infoDialog(tr("更新失败"), err.Error(), []string{tr("可到发布页手动下载")})
-				return
-			}
-			u.finishUpdate(staged)
-		})
-	}()
-}
-
-// finishUpdate swaps the staged program in and restarts. The window is closed
-// afterwards, which runs the normal teardown — system proxy restored, core
-// stopped, health ownership released — so the new instance starts clean.
-func (u *natUI) finishUpdate(staged string) {
-	exe, err := os.Executable()
-	if err != nil {
-		u.addLog(tr("更新失败: ")+err.Error(), true)
-		return
-	}
-	if abs, aerr := filepath.Abs(exe); aerr == nil {
-		exe = abs
-	}
-	if u.m.connected && !u.m.working {
-		u.doDisconnect()
-	}
-	if err := applyUpdate(exe); err != nil {
-		u.m.updNote = tr("更新失败")
-		u.addLog(tr("更新失败: ")+err.Error(), true)
-		u.invalidate()
-		u.infoDialog(tr("更新失败"), err.Error(), []string{tr("请关闭其它正在运行的实例后重试")})
-		return
-	}
-	_ = staged
-	u.m.updNote = tr("更新完成，正在重启…")
-	u.addLog(tr("更新完成，正在重启…"), false)
-	u.invalidate()
-	if err := restartDetached(exe); err != nil {
-		u.addLog(tr("自动重启失败，请手动打开程序"), true)
-	}
-	u.mw.Close()
-}
-
-// startGeoDownload fetches the geo databases the bypass preset needs and then
-// applies it. Called on the GUI thread; the transfer runs off-thread and
-// reports through the log panel so a slow download is visible rather than
-// looking like a dead click.
-func (u *natUI) startGeoDownload() {
-	if u.m.geoBusy {
-		return
-	}
-	dir, err := coreDir()
-	if err != nil {
-		u.addLog(tr("无法定位核心目录: ")+err.Error(), true)
-		return
-	}
-	u.m.geoBusy = true
-	u.addLog(tr("缺少 Geo 数据，开始下载（约 13 MB）…"), false)
-	u.invalidate()
-	go func() {
-		derr := core.DownloadGeoDataVia(u.ctx, dir, geoProxyAddr(), func(line string) {
-			u.sync(func() { u.addLog(line, false) })
-		})
-		u.sync(func() {
-			u.m.geoBusy = false
-			if derr != nil {
-				u.addLog(tr("Geo 数据下载失败: ")+derr.Error(), true)
-				if errors.Is(derr, core.ErrGeoNoRoute) {
-					u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
-				}
-				u.invalidate()
-				return
-			}
-			u.addLog(tr("Geo 数据就绪，已启用「绕过大陆」"), false)
-			u.mutateSettings(func(s *clientSettings) { s.ProxyMode = modeBypass })
-		})
-	}()
 }
 
 // gotoPage switches pages. The start page is always Home, so nothing about the
@@ -567,27 +442,19 @@ func (u *natUI) actionSetting(id string) {
 		return
 	}
 	label, val := fieldTitle(id), strings.TrimSpace(v)
-	// Every outcome is reported on screen, not only in the log: the field may be
-	// scrolled out of view, and "I clicked OK and nothing happened" is the worst
-	// answer a settings dialog can give.
 	if err := f.set(&u.m.set, val); err != nil {
 		u.addLog(err.Error(), true)
-		u.infoDialog(tr("设置未保存"), err.Error(), []string{trf("输入：%s", val)})
 		return
 	}
 	if err := saveSettings(u.m.set); err != nil {
 		u.addLog(tr("设置保存失败: ")+err.Error(), true)
-		u.infoDialog(tr("设置未保存"), tr("设置保存失败: ")+err.Error(), nil)
 		return
 	}
 	if u.m.connected {
 		u.m.setDirty = true
 	}
 	u.addLog(tr("已保存：")+label+" = "+val, false)
-	// Repaint first: the page should already show the new value when the user
-	// dismisses the confirmation.
 	u.invalidate()
-	u.infoDialog(tr("设置已保存"), label+" = "+val, []string{tr("重新连接后生效")})
 	if id == "set:picknode" {
 		// normalize may have cleared a pin that does not match the family.
 		if trimmed := strings.TrimSpace(v); trimmed != "" && u.m.set.Pin == "" {
@@ -656,84 +523,8 @@ func (u *natUI) actionAbout(id string) {
 		} else {
 			u.addLog(tr("诊断信息已复制到剪贴板"), false)
 		}
-	case "about:copycode":
-		// The code is what the maintainer needs to stop (or un-stop) this
-		// install, so copying it beats asking the user to retype 16 characters.
-		if err := setClipboardText(u.m.set.ControlCode); err != nil {
-			u.addLog(tr("复制失败")+": "+err.Error(), true)
-		} else {
-			u.addLog(tr("控制码已复制到剪贴板"), false)
-		}
-	case "about:checkcontrol":
-		u.startControlCheck(true)
 	case "about:opendata":
-		// Still used by the Logs page's diagnostics tab.
 		u.openDataDir()
-	case "about:project":
-		openURL(repoURL)
-	case "about:releases":
-		openURL(repoReleasesURL)
-	case "about:issues":
-		openURL(repoIssuesURL)
-	case "about:notices":
-		openURL(repoNoticesURL)
-	case "about:license":
-		openURL(repoLicenseURL)
-	}
-}
-
-func (u *natUI) actionUpdate(id string) {
-	switch id {
-	case "upd:check":
-		if u.m.updBusy {
-			return
-		}
-		u.m.updBusy = true
-		u.m.updNote = tr("正在检查…")
-		u.invalidate()
-		go func() {
-			// fetchLatestVersion, not latestVersion: a manual check must not be
-			// answered from the 6h cache, or the button would lie.
-			latest, answered := fetchLatestVersion(u.ctx)
-			u.sync(func() {
-				u.m.updBusy = false
-				u.m.updChecked = true
-				u.m.updTime = time.Now()
-				switch {
-				case !answered:
-					u.m.updLatest = ""
-					u.m.updAvail = ""
-					u.m.updNote = tr("检查失败：发布页不可达（网络受限或 GitHub 被拦截）")
-				case latest == "":
-					// The repository answered and has no releases yet: saying
-					// "unreachable" here would blame the network for a version
-					// that simply does not exist.
-					u.m.updLatest = ""
-					u.m.updAvail = ""
-					u.m.updNote = tr("发布页还没有 Release，可到项目主页查看进度")
-				default:
-					u.m.updLatest = latest
-					if newerVersion(latest, resolveVersion()) {
-						u.m.updAvail = latest
-						u.m.updNote = trf("发现新版本 v%s，点「立即更新」直接安装", latest)
-					} else {
-						u.m.updAvail = ""
-						u.m.updNote = tr("已是最新版本")
-					}
-				}
-				u.invalidate()
-			})
-		}()
-	case "upd:install":
-		u.startUpdate()
-	case "upd:core", "core:update":
-		u.doCore()
-	case "upd:refresh":
-		resetCoreCapabilityCache()
-		u.addLog(tr("重新探测内核…"), false)
-		go u.probeCore()
-	case "set:reset":
-		u.resetSettings()
 	}
 }
 

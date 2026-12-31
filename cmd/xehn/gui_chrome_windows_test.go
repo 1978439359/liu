@@ -158,7 +158,7 @@ func TestCaptionStripSyncsParentCompositeAndBottomPixels(t *testing.T) {
 	u.cw.Invalidate()
 	u.paintNow()
 
-	// Drain any queued WalkSync layout results (same pump showStartupNotice uses).
+	// Drain any queued WalkSync layout results before inspecting the live window.
 	deadline := time.Now().Add(150 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		mw.PumpUntil(func() bool { return time.Now().After(deadline) })

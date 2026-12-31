@@ -25,13 +25,11 @@ import (
 
 const (
 	regBaseURL      = "https://api.cloudflareclient.com/v0a4005/reg"
-	apiReachURL     = "https://api.cloudflareclient.com/"
 	apiHost         = "api.cloudflareclient.com"
 	cfClientVersion = "a-6.11-2223"
 	cfUserAgent     = "okhttp/3.12.1"
 	defaultAccount  = "warpscout-account.json"
 	defaultRelay    = "https://edge-client-api.vercel.app"
-	apiReachTimeout = 3 * time.Second
 	registerTimeout = 15 * time.Second
 	relayTimeout    = 45 * time.Second
 	regTunnelMSS    = 1200
@@ -291,21 +289,6 @@ func doJSONAs(ctx context.Context, client *http.Client, method, urlStr, token, u
 	return respBody, nil
 }
 
-func apiReachable(client *http.Client) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), apiReachTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiReachURL, nil)
-	if err != nil {
-		return false
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	resp.Body.Close()
-	return true
-}
-
 func regTransport(proxy *url.URL) *http.Transport {
 	d := &net.Dialer{}
 	t := &http.Transport{DialContext: d.DialContext}
@@ -447,9 +430,6 @@ func obtainAccount(ctx context.Context, o options, ips []netip.Addr, timeout tim
 	// censored link. Treating its negative as final is what pushed users onto
 	// two fallbacks that cannot work and reported a plain network error for an
 	// account that was merely in the wrong folder.
-	if !apiReachable(direct) {
-		fmt.Fprintln(os.Stderr, errPal.dim("API did not answer the reachability probe; trying registration anyway..."))
-	}
 	a, lastErr := mintAccount(ctx, direct, existing)
 	if lastErr == nil {
 		return a, nil

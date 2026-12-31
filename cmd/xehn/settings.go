@@ -111,8 +111,7 @@ type clientSettings struct {
 	// OpenVPN is the V2 egress switch: a VPN Gate relay dialled from inside the
 	// base protocol. Mutually exclusive with Psiphon — both replace the final
 	// exit, and a session can only land in one place.
-	OpenVPN    bool `json:"openvpn"`
-	AutoRepair bool `json:"auto_repair"`
+	OpenVPN bool `json:"openvpn"`
 	// PsiphonRegion is the preferred Psiphon exit country (ISO alpha-2, upper
 	// case). Empty means "automatic" — Psiphon picks the region itself.
 	PsiphonRegion string `json:"psiphon_region"`
@@ -205,14 +204,6 @@ type clientSettings struct {
 	// because someone tidied their taskbar is a bug, not a preference. The
 	// switch exists because "really quit" is a legitimate thing to want.
 	CloseToTray bool `json:"close_to_tray"`
-
-	// ControlCode is this install's remote-control identity: derived from the
-	// machine on Windows, shown on the About page, and checked against the
-	// published stop list so a build can be switched off without shipping a
-	// new release. It is persisted only so the About page can show it before
-	// the first check and so a non-Windows build has something stable.
-	ControlCode string `json:"control_code"`
-
 	// Starred holds endpoints marked as favourites; the node list shows them
 	// first and they survive a rescan.
 	Starred []string `json:"starred"`
@@ -234,7 +225,6 @@ func defaultSettings() clientSettings {
 		Proto:       protoAWG,
 		OuterProto:  protoWG,
 		InnerProto:  protoWG,
-		AutoRepair:  true,
 		MixedPort:   core.DefaultMixedPort,
 		APIPort:     core.DefaultAPIPort,
 		CaptureMode: captureProxy,
@@ -484,7 +474,6 @@ func (s *clientSettings) normalize() {
 	s.MTU = 0
 	s.TimeoutSec = 2
 	s.Rescan = false
-	s.AutoRepair = true
 	s.DNSCustom = ""
 	s.DNSOff = false
 	s.DNSLeak = true
@@ -517,11 +506,6 @@ func (s *clientSettings) normalize() {
 		s.OpenVPNRegion = ""
 	}
 	s.OpenVPNNode = strings.TrimSpace(s.OpenVPNNode)
-	// The control code is compared against a hand-written list, so it is kept
-	// in one spelling: upper case, four-character groups, nothing else.
-	if s.ControlCode != "" {
-		s.ControlCode = normalizeControlCode(s.ControlCode)
-	}
 	out := s.Starred[:0]
 	for _, e := range s.Starred {
 		if e = strings.TrimSpace(e); e != "" {
@@ -661,7 +645,6 @@ func (s clientSettings) apply(o *options) {
 	o.proxyMode = s.ProxyMode
 	o.domainDirect = s.domainDirectList()
 	o.domainProxy = s.domainProxyList()
-	o.noGuard = !s.AutoRepair
 	o.endpointRank = normalizeRank(s.EndpointRank)
 	o.ipStack = normalizeStack(s.IPStack)
 	o.congestion = normalizeCC(s.Congestion)

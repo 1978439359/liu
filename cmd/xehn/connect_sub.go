@@ -153,9 +153,6 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 			fmt.Fprintln(os.Stderr, errPal.warn("state not persisted: "+err.Error()))
 		}
 		stageMsg(fmt.Sprintf("[%s] 连接成功（前置 = 订阅节点，出口 = Psiphon）", label))
-		if !opts.noGuard {
-			ensureSessionGuard(state)
-		}
 		return nil
 	case opts.openvpnMode:
 		// Subscription mode has no WARP pipeline to pick a relay for us: the
@@ -204,9 +201,6 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 				stageMsg(fmt.Sprintf("[%s] 注意：固定节点 %s 本次未能连接，实际出口 = %s（你的固定选择仍保留）",
 					label, opts.openvpnNodePin, node.id()))
 			}
-			if !opts.noGuard {
-				ensureSessionGuard(state)
-			}
 			return nil
 		}
 		if lastErr == nil {
@@ -224,9 +218,6 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 		fmt.Fprintln(os.Stderr, errPal.warn("state not persisted: "+err.Error()))
 	}
 	stageMsg(fmt.Sprintf("[%s] 连接成功（出口 = %s）", label, opts.activeProxy))
-	if !opts.noGuard {
-		ensureSessionGuard(state)
-	}
 	return nil
 }
 

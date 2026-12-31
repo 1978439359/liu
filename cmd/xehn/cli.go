@@ -175,7 +175,7 @@ var commands = []command{
 	},
 	{
 		name:  "list",
-		brief: "show cached scan results",		intro: []string{
+		brief: "show cached scan results", intro: []string{
 			"Lists every cached endpoint from the last scan of this protocol,",
 			"newest scan first. Use -p to pick the protocol.",
 		},
@@ -244,12 +244,6 @@ func main() {
 		// the command list on purpose — users never type this by hand.
 		os.Exit(core.RunProxyHelper(os.Args[2:]))
 	}
-	if len(os.Args) >= 2 && os.Args[1] == "guard" {
-		// Internal: the data-plane watcher connect spawns so a session that
-		// outlives its own connect command still gets guarded. Hidden like
-		// watchdog - nobody types it by hand.
-		os.Exit(runHealthGuard(os.Args[2:]))
-	}
 	if len(os.Args) >= 2 && os.Args[1] == "watchdog" {
 		// Internal: the orphan-core guard the GUI spawns once per core
 		// start. Not in the command list on purpose either.
@@ -279,11 +273,6 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	// "version" must stay a bare string: install.sh compares its whole output.
-	if cmd.name != "version" {
-		noticeUpdate(ctx)
-	}
 
 	if err := cmd.run(ctx, opts); err != nil {
 		fmt.Fprintln(os.Stderr, errPal.fail(err.Error()))

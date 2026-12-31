@@ -74,27 +74,6 @@ func TestBudgetSkippedIsNotAFailure(t *testing.T) {
 // default contains 6s reserved for the direct TCP reach check; when the caller
 // skips that check the 6s would otherwise sit unused, and a 99-node sweep pays it
 // once per node.
-func TestSkipReachCheckReclaimsItsBudget(t *testing.T) {
-	def := DefaultProbeConfig()
-
-	skipping := def
-	skipping.SkipReachCheck = true
-	skipping.Render = func(string) ([]byte, error) { return nil, errors.New("unused") }
-	got, cleanup := normalizeProbeConfig(skipping)
-	cleanup()
-	if got.PerNodeTimeout != def.PerNodeTimeout-probeReachTimeout {
-		t.Fatalf("skipping the reach check must reclaim %v, got %v", probeReachTimeout, got.PerNodeTimeout)
-	}
-
-	// A caller that keeps the reach check keeps the full window.
-	keeping := def
-	keeping.Render = func(string) ([]byte, error) { return nil, errors.New("unused") }
-	got2, cleanup2 := normalizeProbeConfig(keeping)
-	cleanup2()
-	if got2.PerNodeTimeout != def.PerNodeTimeout {
-		t.Fatalf("the reach-check path must keep %v, got %v", def.PerNodeTimeout, got2.PerNodeTimeout)
-	}
-}
 
 // TestProbeDownloadTriesEverySource pins the fallback that stops a throttled
 // Cloudflare endpoint from reading as a dead relay.

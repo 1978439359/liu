@@ -217,12 +217,7 @@ proxies:
     udp: true
 proxy-groups:
   - name: G
-    type: url-test
-    url: http://www.gstatic.com/generate_204
-    interval: 300
-    tolerance: 50
-    lazy: true
-    timeout: 3000
+    type: select
     proxies:
       - PROBE
 rules:

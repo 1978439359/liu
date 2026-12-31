@@ -110,15 +110,6 @@ func TestIPv6RenderingAndDoHBrackets(t *testing.T) {
 	validateConfigWithCoreIfPresent(t, mCfg)
 }
 
-func TestDistinctExitIPv6(t *testing.T) {
-	if got := distinctExitIPv6(clientState{ExitIP: "2a09::1", ExitIPv6: "2a09::1"}); got != "" {
-		t.Fatalf("same v6 exit should not duplicate: got %q", got)
-	}
-	if got := distinctExitIPv6(clientState{ExitIP: "104.28.1.1", ExitIPv6: "2a09::1"}); got != "2a09::1" {
-		t.Fatalf("dual-stack v6 exit = %q, want 2a09::1", got)
-	}
-}
-
 func TestPsiphonUsesInPortNotInTypeSocks(t *testing.T) {
 	t.Run("mode A", func(t *testing.T) {
 		opts := options{
@@ -264,16 +255,6 @@ func TestDNSServerRulesPinDoHAndBootstrapAndTunSniffer(t *testing.T) {
 	}
 }
 
-func TestCloudflareSpeedRequestIncludesReferer(t *testing.T) {
-	req, err := newCloudflareSpeedRequest(1024)
-	if err != nil {
-		t.Fatalf("newCloudflareSpeedRequest: %v", err)
-	}
-	if got := req.Header.Get("Referer"); got != metaReferer {
-		t.Fatalf("Referer = %q, want %q", got, metaReferer)
-	}
-}
-
 func TestOpenVPNAndWGDefaultMTUAndTuning(t *testing.T) {
 	if got := nestedOpenVPNMTU(0); got != 1160 {
 		t.Fatalf("nestedOpenVPNMTU(0) = %d, want 1160", got)
@@ -398,81 +379,6 @@ func TestPsiphonTunMultiDoHGuardBlockAndQUICWithoutGeo(t *testing.T) {
 		}
 	}
 	validateConfigWithCoreIfPresent(t, cfg)
-}
-
-func TestProbeThroughputFallbackPayload(t *testing.T) {
-	prevPrimary := throughputPrimaryFmt
-	prevFallbacks := throughputFallbackURLs
-	t.Cleanup(func() {
-		throughputPrimaryFmt = prevPrimary
-		throughputFallbackURLs = prevFallbacks
-	})
-
-	const wantBytes = 128 * 1024
-	payload := bytes.Repeat([]byte("A"), wantBytes)
-
-	primaryHits := 0
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		primaryHits++
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer primary.Close()
-
-	var gotRange string
-	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotRange = r.Header.Get("Range")
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(payload[:len(payload)/2])
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		time.Sleep(20 * time.Millisecond)
-		_, _ = w.Write(payload[len(payload)/2:])
-	}))
-	defer secondary.Close()
-
-	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp, err := http.DefaultTransport.RoundTrip(r)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		for k, vs := range resp.Header {
-			for _, v := range vs {
-				w.Header().Add(k, v)
-			}
-		}
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
-	}))
-	defer proxySrv.Close()
-
-	pu, err := url.Parse(proxySrv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	port, err := strconv.Atoi(pu.Port())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	throughputPrimaryFmt = primary.URL + "/__down?bytes=%d"
-	throughputFallbackURLs = []string{secondary.URL + "/three.min.js"}
-
-	bps, err := probeThroughput(port, wantBytes, 5*time.Second)
-	if err != nil {
-		t.Fatalf("probeThroughput should succeed on fallback 206 payload, got err=%v", err)
-	}
-	if bps <= 0 {
-		t.Fatalf("expected positive throughput, got %d", bps)
-	}
-	if primaryHits != 1 {
-		t.Fatalf("expected primary to be tried once before fallback, hits=%d", primaryHits)
-	}
-	if gotRange != "bytes=0-131071" {
-		t.Fatalf("expected Range header bytes=0-131071, got %q", gotRange)
-	}
 }
 
 func TestMASQUERankingAndSpeedFloorDefaults(t *testing.T) {

@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -60,11 +59,6 @@ func setupScan(opts options) (protoRun, []netip.Addr, error) {
 		// With -through the endpoints are dialled from inside the outer tunnel,
 		// which carries both families whatever the host has.
 		return run, nil, fmt.Errorf("no routable %s address on this host - nothing to scan", famName(scanV6))
-	} else if opts.through == "" && scanV6 && !v6EgressReachable(1500*time.Millisecond) {
-		// An address exists but the IPv6 internet does not answer. Failing here
-		// (1.5s) is the difference between a clear reason and a port sweep that
-		// runs for minutes and then reports "no reachable WARP port".
-		return run, nil, fmt.Errorf("本机没有可用的 IPv6 出网（IPv6 探测超时）：当前网络无法直连 Cloudflare 的 IPv6 端点。请改用 IPv4 或双栈")
 	}
 
 	sample := opts.perSubnet
@@ -206,15 +200,6 @@ func runScanCmd(ctx context.Context, opts options) error {
 		return fmt.Errorf("%s", noEndpointMsg(opts))
 	}
 
-	if (opts.speed || opts.bestBy == bestKeySpeed) && showsSpeed(opts) {
-		if !opts.speed {
-			fmt.Fprintln(os.Stderr, errPal.dim("\n-best-by speed ranks by throughput, so the speedtest phase runs even without -speed"))
-		}
-		runWithUI(opts, cancel, false, "", "q to skip the rest", func(emit emitter) {
-			measureSpeed(ctx, ph, time.Duration(opts.timeoutSec)*time.Second, emit)
-		})
-	}
-
 	// Persist the sweep for connect: its endpoint pick, rotation and dead-marking
 	// all read this entry, and until now a standalone scan never healed a stale
 	// cache (scanTTL is hours, so connects kept rotating through corpse
@@ -284,38 +269,6 @@ func showsSpeed(opts options) bool {
 	return !opts.noReport && opts.output != ""
 }
 
-func measureSpeed(ctx context.Context, ph phaseResult, timeout time.Duration, emit emitter) {
-	picks := speedTargets(ph.results)
-	const label = "Speedtest phase: measuring picked endpoints one at a time"
-	emit(barBeginMsg{label: label, total: len(picks)})
-
-	prevGC := debug.SetGCPercent(speedGCPercent)
-	defer debug.SetGCPercent(prevGC)
-
-	tn, err := newTunnel(ph.run)
-	if err != nil {
-		emit(stepMsg{fail: true, summary: fmt.Sprintf("speedtest failed: %v", err)})
-		return
-	}
-	defer closeAfterDrain(tn)
-
-	speeds := make(map[string]float64, len(picks))
-	for _, p := range picks {
-		if ctx.Err() != nil {
-			break
-		}
-		speeds[p.endpoint] = endpointSpeed(ctx, tn, p.endpoint, timeout)
-		emit(speedMsg{endpoint: p.endpoint, mbps: speeds[p.endpoint]})
-		emit(probedMsg{})
-	}
-	for i, r := range ph.results {
-		ph.results[i].speed = speeds[r.endpoint]
-	}
-
-	emit(barEndMsg{label: label, summary: fastestNote(speeds)})
-	emit(doneMsg{})
-}
-
 func fastestNote(speeds map[string]float64) string {
 	var endpoint string
 	var best float64
@@ -331,23 +284,7 @@ func fastestNote(speeds map[string]float64) string {
 }
 
 func closeAfterDrain(tn tunnel) {
-	time.Sleep(speedDrain)
 	tn.Close()
-}
-
-func endpointSpeed(ctx context.Context, tn tunnel, endpoint string, timeout time.Duration) float64 {
-	for attempt := 0; attempt < max(tn.attempts(), 1); attempt++ {
-		if ctx.Err() != nil {
-			break
-		}
-		if !tn.handshake(ctx, endpoint, timeout) {
-			continue
-		}
-		if mbps, ok := tn.stack().speedTest(ctx); ok {
-			return mbps
-		}
-	}
-	return 0
 }
 
 func anyEndpoint(ph phaseResult) bool {

@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"math/rand"
 	"net"
-	"net/http"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -16,38 +14,6 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
-
-const (
-	metaHost = "speed.cloudflare.com"
-	metaURL  = "https://" + metaHost + "/meta"
-	// Without a Referer the endpoint answers 403.
-	metaReferer      = "https://" + metaHost
-	speedURL         = "https://" + metaHost + "/__down?bytes=104857600"
-	speedWarmupBytes = 1 << 20
-	speedSample      = 3 * time.Second
-	speedTimeout     = 20 * time.Second
-	speedDrain       = 250 * time.Millisecond
-	// GOGC for the speedtest phase only, see measureSpeed.
-	speedGCPercent = 20
-)
-
-func fetchMeta(ctx context.Context, client *http.Client, url string) (string, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", false
-	}
-	req.Header.Set("Referer", metaReferer)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if err != nil {
-		return "", false
-	}
-	return string(body), true
-}
 
 const portProbeSample = 12
 
@@ -108,33 +74,6 @@ func scanFamilyV6() bool {
 		scanV6Val = !haveAddrFamily(false) && haveAddrFamily(true)
 	})
 	return scanV6Val
-}
-
-// v6EgressReachable answers the one question an IPv6-only connect must settle
-// before scanning: can this host reach the IPv6 internet at all? A ULA-only or
-// IPv4-only host passes haveAddrFamily, then the port sweep spends minutes
-// timing out against every endpoint — the "it just keeps scanning" report.
-//
-// Several targets, and any one answering is enough. A single fixed probe is not
-// safe: Cloudflare's 1.1.1.1 anycast is blocked on some Chinese networks while
-// the host's own IPv6 works fine, and that alone would have reported "no IPv6"
-// on a machine that had it. The list spans CN and global resolvers plus a WARP
-// endpoint, so a probe only fails when IPv6 genuinely has no route.
-func v6EgressReachable(timeout time.Duration) bool {
-	for _, target := range []string{
-		"[2400:3200::1]:53",              // AliDNS v6, reachable from CN
-		"[2402:4e00::]:53",               // DNSPod v6, reachable from CN
-		"[2001:4860:4860::8888]:53",      // Google DNS v6
-		"[2606:4700:4700::1111]:443",     // Cloudflare v6 anycast
-		"[2606:4700:d0::a29f:c001]:2408", // WARP endpoint
-	} {
-		c, err := net.DialTimeout("tcp", target, timeout)
-		if err == nil {
-			_ = c.Close()
-			return true
-		}
-	}
-	return false
 }
 
 func interfaceAddr(name string, v6 bool) (netip.Addr, error) {

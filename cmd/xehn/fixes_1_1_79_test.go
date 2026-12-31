@@ -87,15 +87,3 @@ func TestMasqueProxyUsesDoHANDTimeout10(t *testing.T) {
 		t.Fatalf("expected handshake-timeout: 10 on masque proxy:\n%s", yaml)
 	}
 }
-
-func TestProbeOneSourceExtractsTraceLoc(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("fl=12f\nip=172.237.81.248\nloc=SG\ncolo=SIN\n"))
-	}))
-	defer srv.Close()
-
-	res := probeOneSource(srv.Client(), srv.URL, 2*time.Second)
-	if !res.reachable || res.state.ExitIP != "172.237.81.248" || res.state.Country != "SG" || res.state.Colo != "SIN" {
-		t.Fatalf("unexpected trace parse result: %+v", res)
-	}
-}

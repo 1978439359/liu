@@ -469,7 +469,7 @@ func (u *natUI) pageSubtitle() string {
 	case pageSettings:
 		return "改动即时保存"
 	case pageAbout:
-		return "本程序 · 开源许可 · 客户端更新 · 内核"
+		return tr("本机信息 · 诊断")
 	case pageLogs:
 		// The mock's "最近 2000 行" describes its own sample data. This client
 		// keeps trimLogTarget lines, so the head states the real ceiling: a

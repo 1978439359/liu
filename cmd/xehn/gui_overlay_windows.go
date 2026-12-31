@@ -35,8 +35,7 @@ import (
 type overlayKind int
 
 const (
-	ovNotice  overlayKind = iota // 使用须知: statement + one acknowledgement
-	ovText                       // one labelled field + OK/Cancel
+	ovText    overlayKind = iota // one labelled field + OK/Cancel
 	ovConfirm                    // question + OK/Cancel
 )
 
@@ -59,7 +58,7 @@ type overlay struct {
 	kind    overlayKind
 	title   string
 	sub     string   // one line under the title
-	body    []string // statement lines (ovNotice) / question lines (ovConfirm)
+	body    []string // question lines (ovConfirm)
 	field   *overlayField
 	okText  string
 	noText  string
@@ -74,8 +73,7 @@ type overlay struct {
 	selAll  bool
 	scroll  int // first visible rune, for values wider than the field
 
-	// answer is how the caller gets the result: nil for a notice, otherwise
-	// called with (typed value, accepted) exactly once as the overlay closes.
+	// answer is how the caller gets the result, called once as the overlay closes.
 	answer func(string, bool)
 }
 
@@ -167,7 +165,7 @@ func (u *natUI) overlayGeomFor(o *overlay) overlayGeom {
 	// Every part is measured from the same constants the painter advances by,
 	// so the card can never be taller or shorter than its content. The old code
 	// mixed a hard-coded 44 with a body height it forgot to subtract, which
-	// clipped the licence text and left an empty band under the button row.
+	// clipped the content and left an empty band under the button row.
 	const (
 		padTop   = 20.0
 		titleH   = 28.0
@@ -275,19 +273,8 @@ func (u *natUI) paintOverlayCard(c *walk.Canvas, o *overlay, active bool) {
 	x := g.x + ovPadX
 	y := g.y + 20
 
-	// Header: title, then an optional one-line subtitle. The notice kind leads
-	// with the app mark — it is the app introducing itself, not an error.
-	if o.kind == ovNotice {
-		if logo := u.overlayLogo(); logo != nil {
-			u.fillRound(c, th.inset, u.r(x, y-2, 32, 32), 9)
-			_ = c.DrawImageStretchedPixels(logo, u.r(x+4, y+2, 24, 24))
-			u.txt(c, x+42, y-2, g.w-2*ovPadX-42, 32, o.title, u.f.f16b, th.text)
-		} else {
-			u.txt(c, x, y, g.w-2*ovPadX, 28, o.title, u.f.f16b, th.text)
-		}
-	} else {
-		u.txt(c, x, y, g.w-2*ovPadX, 28, o.title, u.f.f16b, th.text)
-	}
+	// Header: title, then an optional one-line subtitle.
+	u.txt(c, x, y, g.w-2*ovPadX, 28, o.title, u.f.f16b, th.text)
 	y += 28
 	if o.sub != "" {
 		u.txt(c, x, y, g.w-2*ovPadX, 20, o.sub, u.f.f10, th.dim)
@@ -321,24 +308,6 @@ func (u *natUI) paintOverlayCard(c *walk.Canvas, o *overlay, active bool) {
 		u.paintOverlayBtn(c, o, "ov:cancel", o.noText, cancelX, by, cancelW, false, active)
 	}
 	u.paintOverlayBtn(c, o, "ov:ok", o.okText, okX, by, okW, true, active)
-}
-
-// overlayLogo is the app mark for the notice header, scaled once and cached on
-// the UI value so a repaint does not re-decode the PNG.
-func (u *natUI) overlayLogo() *walk.Bitmap {
-	if u.ovLogo != nil {
-		return u.ovLogo
-	}
-	src := logoImage()
-	if src == nil {
-		return nil
-	}
-	bmp, err := walk.NewBitmapFromImageForDPI(resizeImage(src, 48, 48), 96)
-	if err != nil {
-		return nil
-	}
-	u.ovLogo = bmp
-	return bmp
 }
 
 // overlayBtnWidth estimates a button's width from its label. CJK runs are near

@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -75,7 +74,6 @@ func runSocksCmd(ctx context.Context, opts options) error {
 	}
 	// The same reason as the speedtest phase: gvisor allocates per packet, and this
 	// tunnel stays under traffic for as long as the process lives.
-	defer debug.SetGCPercent(debug.SetGCPercent(speedGCPercent))
 
 	ln, err := net.Listen("tcp", net.JoinHostPort(opts.listen, strconv.Itoa(opts.port)))
 	if err != nil {
@@ -83,8 +81,7 @@ func runSocksCmd(ctx context.Context, opts options) error {
 	}
 	defer ln.Close()
 
-	exit, gotExit := fetchExit(ctx, tn, timeout)
-	writeSocksBanner(os.Stderr, newConStyles(consoleRenderer(os.Stderr)), ln.Addr().String(), endpoint, run, exit, gotExit)
+	writeSocksBanner(os.Stderr, newConStyles(consoleRenderer(os.Stderr)), ln.Addr().String(), endpoint, run)
 
 	go func() {
 		<-ctx.Done()
@@ -109,25 +106,8 @@ func throughLabel(run protoRun) string {
 	return fmt.Sprintf("%s through %s", run.name, outer.label)
 }
 
-func fetchExit(ctx context.Context, tn tunnel, timeout time.Duration) (metaResult, bool) {
-	body, ok := tn.stack().fetch(ctx, timeout)
-	if !ok {
-		return metaResult{}, false
-	}
-	return parseMeta(body), true
-}
-
-func socksExitLine(t metaResult) string {
-	node := fmt.Sprintf("%s (%s node)", exitColoLocation(t), exitColo(t))
-	if t.loc == t.coloISO {
-		return node
-	}
-	return exitRegion(t) + " via " + node
-}
-
-// The warning comes before the address on purpose: the address is what gets
-// copied, so the reader has to pass the caveat to reach it.
-func writeSocksBanner(w io.Writer, st conStyles, proxy, endpoint string, run protoRun, exit metaResult, gotExit bool) {
+// The warning comes before the connection details so it cannot be missed.
+func writeSocksBanner(w io.Writer, st conStyles, proxy, endpoint string, run protoRun) {
 	fmt.Fprintln(w, st.warn.Bold(true).Render(socksTestingNote))
 	fmt.Fprintln(w, "One tunnel, no reconnect, no failover. For everyday use take a \"scan -conf\" config into a real client.")
 	fmt.Fprintln(w)
@@ -137,9 +117,6 @@ func writeSocksBanner(w io.Writer, st conStyles, proxy, endpoint string, run pro
 		{"Endpoint", st.title.Render(endpoint)},
 		{"Tunnel", throughLabel(run)},
 	}
-	if gotExit {
-		rows = append(rows, [2]string{"Exit", st.ok.Render(socksExitLine(exit))})
-	}
 	lines := make([]string, len(rows))
 	for i, r := range rows {
 		lines[i] = st.dim.Render(fmt.Sprintf("%-9s", r[0])) + r[1]
@@ -147,10 +124,6 @@ func writeSocksBanner(w io.Writer, st conStyles, proxy, endpoint string, run pro
 	fmt.Fprintln(w, st.box.Render(strings.Join(lines, "\n")))
 	fmt.Fprintln(w)
 
-	if gotExit {
-		fmt.Fprintf(w, "Exit is what %s reports. Confirm it elsewhere:\n", st.accent.Render(metaHost))
-		fmt.Fprintf(w, "  %s\n\n", st.accent.Render(fmt.Sprintf("curl -x socks5h://%s https://ifconfig.co/json", proxy)))
-	}
 	fmt.Fprintf(w, "Point clients at %s, not %s - the name has to be resolved in the tunnel.\n",
 		st.ok.Render("socks5h://"), st.fail.Render("socks5://"))
 	fmt.Fprintln(w, "\n"+st.dim.Render("Ctrl+C to stop the proxy"))
@@ -201,10 +174,8 @@ func serveSOCKS(ctx context.Context, c net.Conn, tnet *netstack.Net) {
 
 // Resolved inside the tunnel, never on the host: a host lookup would leak the
 // query onto the very network this command exists to bypass, and it answers with
-// addresses picked for the host's own region. The v4 answer is taken for the same
-// reason the meta fetch takes it - and, nested, because netstack tries the
-// addresses in order with a share of the deadline each, so an IPv6 answer that
-// does not pass eats the budget the working v4 one needed.
+// addresses picked for the host's own region. Prefer IPv4 because netstack tries
+// addresses in order with a share of the deadline each.
 func resolveInTunnel(ctx context.Context, tnet *netstack.Net, target string) (string, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
@@ -221,6 +192,18 @@ func resolveInTunnel(ctx context.Context, tnet *netstack.Net, target string) (st
 		return "", fmt.Errorf("no address for %s", host)
 	}
 	return net.JoinHostPort(preferV4(ips), port), nil
+}
+
+func preferV4(ips []string) string {
+	for _, ip := range ips {
+		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
+			return ip
+		}
+	}
+	if len(ips) == 0 {
+		return ""
+	}
+	return ips[0]
 }
 
 // No authentication and CONNECT only: no consumer of this command uses BIND or

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -140,7 +139,12 @@ const (
 	// arrive. The budget is scaled to the list (see RunOpenVPNProbe) so that it
 	// can never decide a node's verdict; this is the "don't download a gigabyte"
 	// backstop, not a ranking input.
-	probeTotalBytesCeiling = 96 << 20
+	probeTotalBytesCeiling  = 96 << 20
+	openVPNProbeGroupName   = "OPENVPN-PROBE"
+	openVPNBatchTimeoutMS   = 15000
+	openVPNBatchHandshakeTO = 25
+	openVPNBatchMaxSize     = 90
+	openVPNBatchWarmupMS    = 9000
 )
 
 // errProbeBudget 表示全局下载预算耗尽、该节点跳过下载（并非节点本身故障）。
@@ -354,11 +358,11 @@ feed:
 			ok++
 		}
 	}
-	cfg.Log(fmt.Sprintf("[probe] 完成：%d/%d 个节点测速成功", ok, len(outcomes)))
+	cfg.Log(fmt.Sprintf("[probe] 完成：%d/%d 个节点握手成功", ok, len(outcomes)))
 	return outcomes
 }
 
-// runOneProbe 完成单个节点：起独立内核 → 就绪 → 真实握手 → 真实下载 → 回收。
+// runOneProbe 完成单个节点：起独立内核 → 就绪 → 真实 OpenVPN 握手 → 回收。
 // 任何失败路径都会通过 defer 保证 Stop() 内核并删除独立子目录。
 func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot int, remaining *atomic.Int64) ProbeOutcome {
 	out := ProbeOutcome{NodeID: node.ID, Stage: "start"}
@@ -476,71 +480,13 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 		return out
 	}
 
-	// 4) 全局预算：原子预留本次下载字节；接近 / 达到 TotalBytes 后停止后续下载。
-	out.Stage = "download"
-	if !reserveProbeBytes(remaining, int64(cfg.BytesPerNode)) {
-		out.Err = errProbeBudget
-		cfg.Log(fmt.Sprintf("[probe] %s 预算用尽，跳过下载（已完成握手 %dms）", node.ID, hsMS))
-		return out
-	}
-
-	// 5) 真实下载：probeThroughput 必须收满 BytesPerNode 字节才算成功。
-	//    它无 ctx 参数，只能用 client.Timeout 间接服从单节点剩余时间；若取消发生
-	//    在下载中途，用 goroutine + select 让本节点及时退出，残留请求由 Timeout 收尾。
-	dlTimeout := cfg.PerNodeTimeout
-	if d, ok := nodeCtx.Deadline(); ok {
-		dlTimeout = time.Until(d)
-	}
-	if dlTimeout <= 0 {
-		out.Err = errors.New("单节点超时，未开始下载")
-		return out
-	}
-	type dlResult struct {
-		bps int64
-		got int64
-		err error
-	}
-	// The window is the node's remaining budget, capped: measuring for 4s gives
-	// a sustained rate, and a relay that cannot deliver 64KB in that window is
-	// too slow to be worth ranking.
-	window := probeDownloadWindow
-	if dlTimeout < window {
-		window = dlTimeout
-	}
-	dlCh := make(chan dlResult, 1)
-	go func() {
-		bps, got, err := probeDownload(mixedPort, cfg.BytesPerNode, window, probeMinSampleBytes)
-		dlCh <- dlResult{bps: bps, got: got, err: err}
-	}()
-	select {
-	case <-nodeCtx.Done():
-		out.Err = nodeCtx.Err()
-		return out
-	case r := <-dlCh:
-		if r.err != nil {
-			// The handshake already proved this relay links and forwards bytes;
-			// a short/slow download sample only means the RATE is unknown. The
-			// old code set Err here, the list painted 超时, and a volunteer home
-			// line that answers in 12s but trickles for the first four seconds
-			// was thrown away — measured as most of a 96-node sweep.
-			out.Bytes = r.got
-			out.Bps = 0
-			out.Stage = "handshake-only"
-			out.HandshakeOnly = true
-			out.Err = nil
-			cfg.Log(fmt.Sprintf("[probe] %s 握手成功（%dms），下载采样不足（%d 字节），按可用记录",
-				node.ID, hsMS, r.got))
-			return out
-		}
-		// A partial transfer still yields a real rate; Bytes records what was
-		// actually received so the number is never a fabricated full download.
-		out.Bytes = r.got
-		out.Bps = r.bps
-		out.Stage = "ok"
-		out.Err = nil
-		cfg.Log(fmt.Sprintf("[probe] %s 完成：握手 %dms · %s（%d 字节）", node.ID, hsMS, formatProbeBps(r.bps), r.got))
-		return out
-	}
+	// The OpenVPN handshake is the endpoint-selection check. Do not download
+	// arbitrary data or require a third-party health endpoint.
+	out.Stage = "ok"
+	out.HandshakeOnly = true
+	out.Err = nil
+	cfg.Log(fmt.Sprintf("[probe] %s OpenVPN 握手成功（%dms）", node.ID, hsMS))
+	return out
 }
 
 // probeAttemptBudget decides how long one handshake attempt may run when the
@@ -743,94 +689,6 @@ func formatProbeBps(bps int64) string {
 	}
 }
 
-// probeDownload measures the relay's real downlink over a TIME window instead of
-// a fixed byte count. A 48 KiB sample finishes in ~40 ms on a 1 MB/s relay, so
-// the number was the TCP slow-start burst, not the sustained rate — the list
-// promised 1.2 MB/s while the session measured 0.5 MB/s on the same class of
-// relay. Reading for a fixed window (capped by bytes) reports what the relay
-// actually sustains, and still fits the per-node budget.
-//
-// A partial transfer is accepted once it clears minBytes: a VPN Gate home router
-// routinely drops the connection after a few hundred KB, and that measurement is
-// still real.
-func probeDownload(mixedPort int, maxBytes int, maxDuration time.Duration, minBytes int64) (bps, got int64, err error) {
-	// Every source in the shared fallback chain is tried, not just Cloudflare.
-	//
-	// speed.cloudflare.com throttles some exits to a trickle while answering
-	// normally otherwise — measured: the request connects, `trace` works, and
-	// the body returns 1 byte. A relay behind such an exit carries traffic
-	// perfectly well but measured as "下载测速失败" here, which the list paints
-	// as 超时. probeThroughput already walks this chain; this path did not.
-	client := &http.Client{
-		// One stall must not eat the whole node budget.
-		Timeout: maxDuration + 3*time.Second,
-		Transport: &http.Transport{
-			Proxy:             http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
-			DisableKeepAlives: true,
-		},
-	}
-	var lastErr error
-	for src := 0; src <= len(throughputFallbackURLs); src++ {
-		bps, got, err = probeDownloadFrom(client, src, maxBytes, maxDuration, minBytes)
-		if err == nil {
-			return bps, got, nil
-		}
-		lastErr = err
-	}
-	return bps, got, lastErr
-}
-
-// probeDownloadFrom measures one source. src==0 is Cloudflare's speed endpoint;
-// the rest come from throughputFallbackURLs, which are static CDN objects that
-// honour Range and are not rate-limited per egress.
-//
-// The rate comes from the shared steady-state caliber — warmup dropped, short
-// segments, median — not from bytes/elapsed. The old whole-transfer average
-// ranked a relay by how much of its sample fell inside TCP slow start, which
-// made a 512 KiB cap measure the cap rather than the link.
-func probeDownloadFrom(client *http.Client, src, maxBytes int, maxDuration time.Duration, minBytes int64) (bps, got int64, err error) {
-	req, err := newThroughputProbeRequest(src, maxBytes)
-	if err != nil {
-		return 0, 0, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	start := time.Now()
-	// One segment is enough to accept: the byte cap is small, and the final
-	// partial segment is the second half of the transfer, not the opening
-	// burst. Requiring two would reject every relay that fits its cap quickly.
-	win := maxDuration - probeSampleWarmup
-	if win < probeSampleSeg {
-		win = probeSampleSeg
-	}
-	s := sampleSteady(resp.Body, probeSampleWarmup, probeSampleSeg, win, int64(maxBytes), 1)
-	got = s.Bytes
-	bps = s.bps(time.Since(start))
-	if got >= minBytes {
-		// Enough bytes over enough time to trust the rate; a truncated tail is
-		// the relay's own problem, not a reason to discard the measurement.
-		return bps, got, nil
-	}
-	return bps, got, fmt.Errorf("仅收到 %d 字节（低于 %d 的采样下限）", got, minBytes)
-}
-
-const (
-	openVPNProbeGroupName   = "OPENVPN-PROBE"
-	openVPNBatchTimeoutMS   = 15000
-	openVPNBatchHandshakeTO = 25
-	openVPNBatchMaxSize     = 90
-	openVPNBatchWarmupMS    = 9000
-)
-
-// buildOpenVPNBatchYAML renders a single mihomo config containing frontProxiesYAML
-// plus every TCP relay in nodes using YAML anchors so shared CA/cert/key PEMs
-// are written once and one mihomo core probes the entire batch via group delay.
 func buildOpenVPNBatchYAML(frontProxiesYAML, frontName string, nodes []ProbeNode, mixedPort, apiPort int) ([]byte, map[string]int, error) {
 	if strings.TrimSpace(frontProxiesYAML) == "" || strings.TrimSpace(frontName) == "" {
 		return nil, nil, errors.New("缺少 OpenVPN 测速前置节点配置")

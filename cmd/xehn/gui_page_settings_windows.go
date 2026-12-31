@@ -147,10 +147,10 @@ func (u *natUI) settingsGroups() []setGroup {
 			sub: routeSub, value: presetLabel(s.ProxyMode), boxW: setFieldMid, enabled: true},
 		{kind: setRowEdit, id: "set:domdirect", label: tr("直连域名"),
 			value: s.DomainDirect,
-			boxW: setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect && s.ProxyMode != modeBlacklist},
+			boxW:  setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect && s.ProxyMode != modeBlacklist},
 		{kind: setRowEdit, id: "set:domproxy", label: tr("代理域名"),
 			value: s.DomainProxy,
-			boxW: setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect},
+			boxW:  setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect},
 		{kind: setRowStatic, id: "", label: tr("QUIC 拦截"),
 			value: tr("已内置启用"), on: true},
 	}
@@ -176,8 +176,6 @@ func (u *natUI) settingsGroups() []setGroup {
 			value: nodeVal, boxW: setCtrlW, enabled: !sub},
 		{kind: setRowStatic, id: "", label: tr("内核版本"),
 			value: orEmpty(u.m.coreVersion, tr("未探测"))},
-		{kind: setRowAction, id: "core:update", label: tr("检查内核更新"),
-			enabled: !u.m.connected && !u.m.coreBusy, value: tr("检查")},
 	}
 
 	return []setGroup{
@@ -823,36 +821,6 @@ func presetHint(p string) string {
 
 // controlStatus is the About card's verdict line: stopped outranks everything,
 // then "checked and fine", then "never reached the list".
-func (u *natUI) controlStatus() (string, walk.Color) {
-	switch {
-	case u.m.control.Stopped:
-		return tr("已停用"), th.warn
-	case u.m.control.Reached:
-		return tr("正常"), th.ok
-	default:
-		return tr("未检查"), th.dim
-	}
-}
-
-// controlCheckedText renders the last check as a compact timestamp, and says so
-// when that check never got an answer.
-func controlCheckedText(st controlState) string {
-	if st.CheckedAt.IsZero() {
-		return tr("尚未检查")
-	}
-	s := st.CheckedAt.Format("01-02 15:04")
-	if !st.Reached {
-		s += " · " + tr("未连上")
-	}
-	return s
-}
-
-// ---------------------------------------------------------------------------
-// Settings dropdown popups
-// ---------------------------------------------------------------------------
-
-// paintFamilyPopup lists the three families. The v6 rows are inert for a
-// protocol whose inner MTU cannot carry v6.
 func (u *natUI) paintFamilyPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
 		rowH = 36.0

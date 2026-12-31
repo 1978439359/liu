@@ -24,8 +24,6 @@
 
 XEHN 是 Windows 下的 Cloudflare WARP 客户端，基于 [`vernette/warpscout`](https://github.com/vernette/warpscout) 做端点扫描，搭配 mihomo 负责流量转发。解压即用，首次连接自动注册设备账号。
 
-仅供学习交流，开源免费，禁止售卖。
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png" />
@@ -40,10 +38,10 @@ XEHN 是 Windows 下的 Cloudflare WARP 客户端，基于 [`vernette/warpscout`
 - 出口：支持叠加 Psiphon 赛风（独立进程，多地区测速）或 OpenVPN / VPN Gate（官方 API 拉取、家宽/机房分类、真实握手与吞吐测速、可固定节点）。
 - 订阅：导入 Clash YAML 或分享链接作为前置节点，拉取和测速都经前置走。
 - 接管方式：默认 WinINET 系统代理（退出自动还原）；可选 TUN 全局模式（需管理员权限，内嵌 wintun）。
-- 分流与 DNS：全局、绕过大陆、黑名单、自定义预设，Geo 规则自动更新，带 DNS Guard 和 IPv6 fail-closed。
+- 分流与 DNS：全局、绕过大陆、黑名单、自定义预设，支持 Geo 规则，带 DNS Guard 和 IPv6 fail-closed。
 - 界面：`lxn/walk` 原生自绘，无 WebView；支持节点地图、延迟排序、浅深主题、中英文切换、字号调整和系统托盘。
 - CLI / GUI 共用同一二进制：双击进界面，带参数走命令行。
-- `mihomo.exe` 独立存放，支持界面内一键检查更新和替换。
+- `mihomo.exe` 独立存放；缺少核心时，首次连接会自动获取所需文件。
 
 ## 下载
 
@@ -92,10 +90,6 @@ go test -v -run TestMihomoAcceptsRenderedConfig ./cmd/xehn
 版本历史与排查记录见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。
 
 </details>
-
-## 运行说明
-
-启动时会提示免费开源声明，“关于”页可查看本机控制码。客户端启动时及每 15 分钟读取 [`control.json`](control.json)（连不上时沿用本地缓存，不影响使用）。
 
 ## 许可
 

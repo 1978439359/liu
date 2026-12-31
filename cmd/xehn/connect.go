@@ -270,9 +270,9 @@ func runConnectInner(ctx context.Context, opts options) error {
 	// core never triggers the prompt, and the port actually answers from the LAN.
 	if opts.allowLan {
 		if err := core.EnsureLanFirewall(opts.mixedPort, coreBinaryPath(opts)); err != nil {
-			stageMsg("局域网共享：未能自动放行端口 " + itoa(int64(opts.mixedPort)) + "（" + err.Error() + "）；若其它设备连不上，请手动允许 mihomo.exe 通过防火墙")
+			stageMsg("局域网共享：未能自动放行端口 " + strconv.Itoa(opts.mixedPort) + "（" + err.Error() + "）；若其它设备连不上，请手动允许 mihomo.exe 通过防火墙")
 		} else {
-			stageMsg("局域网共享：端口 " + itoa(int64(opts.mixedPort)) + " 已放行（专用/域网络）")
+			stageMsg("局域网共享：端口 " + strconv.Itoa(opts.mixedPort) + " 已放行（专用/域网络）")
 		}
 	}
 	// TUN needs an elevated process to create the adapter and edit routes. Fail
@@ -520,12 +520,12 @@ func runConnectInner(ctx context.Context, opts options) error {
 	syncBundledResources(cDir)
 	bin, err := core.EnsureBinary(cDir, opts.corePath)
 	if err != nil {
-		return fmt.Errorf("Clash 核心不可用（应位于 %s）：%w；请放入 mihomo.exe 或用底栏「核心」按钮下载", core.CoreInDir(cDir), err)
+		return fmt.Errorf("Clash 核心不可用（应位于 %s）：%w；请检查网络和安全软件后重试连接以自动获取核心", core.CoreInDir(cDir), err)
 	}
 	// Capability gate: never render a protocol the running core cannot parse.
 	// Each probe feeds the real binary a minimal config of exactly the shape
 	// connect renders and asks `mihomo -t`; anything less than a clean pass
-	// means "upgrade the core" — the honest answer up front instead of an
+	// means the current core cannot support this configuration — the honest answer up front instead of an
 	// unknown-field error after the config is written.
 	gates := []string{userProto}
 	if opts.through != "" {
@@ -536,7 +536,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 	}
 	for _, p := range gates {
 		if !protoSupportedBy(bin, cDir, p) {
-			return fmt.Errorf("当前 Core 不支持 %s 协议配置，请升级 Core（Mihomo 官方最新版）", protoLabel(p))
+			return fmt.Errorf("当前 Core 不支持 %s 协议配置，请使用支持该协议的 Mihomo 核心", protoLabel(p))
 		}
 	}
 	stageMsg(fmt.Sprintf("[%s] Clash 核心就绪，协议配置校验通过", label))
@@ -596,9 +596,6 @@ func runConnectInner(ctx context.Context, opts options) error {
 			// takes ownership of its own sessions from its status loop.
 			// The settings page's "auto repair" switch is the one way out: with
 			// it off the session simply is not watched.
-			if !opts.noGuard {
-				ensureSessionGuard(state)
-			}
 			return nil
 		}
 		lastErr = serr
@@ -755,7 +752,7 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 		return err
 	}
 	if !protoSupportedBy(bin, cDir, opts.proto) {
-		return fmt.Errorf("当前 Core 不支持 %s 协议配置，请升级 Core（Mihomo 官方最新版）", protoLabel(opts.proto))
+		return fmt.Errorf("当前 Core 不支持 %s 协议配置，请使用支持该协议的 Mihomo 核心", protoLabel(opts.proto))
 	}
 	// Reap anything a previous session left behind: the core and the Psiphon
 	// sidecar both outlive the CLI, and both hold ports the new session needs.
@@ -812,13 +809,6 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 			// Reaching here with tunMode means the core was already elevated
 			// (the gate at the top of every entry point refuses otherwise), so
 			// there is nothing to warn about.
-			// A CLI connect returns while both cores keep serving, so the session
-			// outlives this process and needs exactly one watcher. The guard is
-			// Psiphon-aware: it repairs a Psiphon session by restarting Psiphon,
-			// never by rotating the underlay (see psiphon_health.go).
-			if !opts.noGuard {
-				ensureSessionGuard(state)
-			}
 			return nil
 		}
 		// A blocked psiphon.exe is an environment problem, not a bad endpoint.
@@ -963,13 +953,13 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	syncBundledResources(cDir)
 	bin, err := core.EnsureBinary(cDir, opts.corePath)
 	if err != nil {
-		return fmt.Errorf("Clash 核心不可用（应位于 %s）：%w；请放入 mihomo.exe 或用底栏「核心」按钮下载", core.CoreInDir(cDir), err)
+		return fmt.Errorf("Clash 核心不可用（应位于 %s）：%w；请检查网络和安全软件后重试连接以自动获取核心", core.CoreInDir(cDir), err)
 	}
 	if !protoSupportedBy(bin, cDir, opts.proto) {
-		return fmt.Errorf("当前 Core 不支持 %s 协议配置，请升级 Core（Mihomo 官方最新版）", protoLabel(opts.proto))
+		return fmt.Errorf("当前 Core 不支持 %s 协议配置，请使用支持该协议的 Mihomo 核心", protoLabel(opts.proto))
 	}
 	if !protoSupportedBy(bin, cDir, probeOpenVPNProto) {
-		return fmt.Errorf("当前 Core 不支持 OpenVPN 出站配置，请升级 Core（Mihomo 官方最新版）")
+		return fmt.Errorf("当前 Core 不支持 OpenVPN 出站配置，请使用支持 OpenVPN 出站的 Mihomo 核心")
 	}
 	stageMsg(fmt.Sprintf("[%s] Clash 核心就绪，协议配置校验通过", label))
 	// Reap anything a previous session left behind: the core outlives the CLI,
@@ -1261,9 +1251,6 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 				// Reaching here with tunMode means the process is already
 				// elevated (every entry point refuses otherwise), so there is
 				// nothing to warn about.
-				if !opts.noGuard {
-					ensureSessionGuard(state)
-				}
 				return nil
 			}
 			lastErr = serr
@@ -1467,15 +1454,7 @@ func connectPsiphonOn(ctx context.Context, opts options, ce cachedEndpoint, run 
 	l.EgressRegion = guardPsiphonRegion(label, l.EgressRegion)
 	ps := &Psiphon{}
 	state, err := startAndVerify(ctx, opts, ce, run, bin, cDir, label, func() error {
-		// Fail fast. The scan verifies an endpoint inside its own netstack, which
-		// says nothing about whether mihomo's outbound can actually forward
-		// through it — and a dead underlay must cost seconds, not the whole
-		// Psiphon tunnel wait. Probe the underlay inbound once before Psiphon.
-		under := underlaySocksPort(opts.mixedPort)
-		if err := probeUnderlaySocks(ctx, under, underlayProbeTimeout); err != nil {
-			return fmt.Errorf("underlay 数据面不可用 (socks 127.0.0.1:%d): %w", under, err)
-		}
-		stageMsg(fmt.Sprintf("[%s] underlay 数据面可用，启动 Psiphon（上游 %s）…", label, l.Upstream))
+
 		if err := ps.Start(ctx, l); err != nil {
 			return fmt.Errorf("psiphon start: %w", err)
 		}
@@ -1493,36 +1472,8 @@ func connectPsiphonOn(ctx context.Context, opts options, ce cachedEndpoint, run 
 		_ = ps.Stop()
 		return clientState{}, err
 	}
-	// Give Psiphon another draw when it landed on an unusably slow server: the
-	// exit alone decides its throughput (measured spread ~150–700 KB/s behind the
-	// same underlay). A restart reuses the SAME SOCKS port, so mihomo's rendered
-	// config keeps pointing at it. Slow-but-working is accepted, never failed.
-	for attempt := 0; ; attempt++ {
-		bps := measureDownBps(opts.mixedPort, psiphonSpeedProbeBytes, psiphonSpeedProbeTimeout)
-		if bps <= 0 {
-			break
-		}
-		stageMsg(fmt.Sprintf("[%s] Psiphon 出口速度 ≈ %d KB/s", label, bps/1024))
-		if bps >= psiphonMinBps || attempt >= psiphonSpeedRetries {
-			break
-		}
-		stageMsg(fmt.Sprintf("[%s] 出口过慢（<%d KB/s），重启 Psiphon 换服务器…", label, psiphonMinBps/1024))
-		if serr := ps.Stop(); serr != nil {
-			break
-		}
-		if serr := ps.Start(ctx, l); serr != nil {
-			break
-		}
-		if serr := ps.WaitForSocks(ctx, psiphonSocksWait); serr != nil {
-			break
-		}
-		if serr := ps.WaitForTunnel(ctx, psiphonTunnelWait); serr != nil {
-			break
-		}
-	}
-	// startAndVerify already proved a real request completed through the mixed
-	// port (which exits via Psiphon) — record that as the terminal lifecycle
-	// state, distinct from "SOCKS up" and "tunnel established".
+	// Psiphon's own tunnel handshake completed; no external-site health probe is
+	// required to mark the local tunnel ready.
 	ps.MarkRealTrafficReady()
 	// Refresh the egress-region list from the server entries Psiphon just
 	// downloaded, once per connect. If the datastore is still locked by the
@@ -1538,170 +1489,6 @@ func connectPsiphonOn(ctx context.Context, opts options, ce cachedEndpoint, run 
 	return state, nil
 }
 
-// underlayProbeHost is an IP literal on purpose: the probe must not depend on
-// the tunnel's DNS while the tunnel is still warming up. Cloudflare's 1.1.1.1
-// answers HTTP on port 80 with a redirect, which is enough to prove a packet
-// made the round trip.
-const underlayProbeHost = "1.1.1.1:80"
-
-// probeUnderlaySocks proves the underlay carries data end to end. A cold
-// WireGuard/AWG tunnel drops the first trigger packet and needs a retry, so a
-// single attempt is not evidence of a dead endpoint: retry inside timeout.
-func probeUnderlaySocks(ctx context.Context, port int, timeout time.Duration) error {
-	if port <= 0 {
-		return fmt.Errorf("underlay socks 端口未知")
-	}
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			if lastErr != nil {
-				return fmt.Errorf("underlay 无响应（基础协议 outbound 未承载流量）: %w", lastErr)
-			}
-			return fmt.Errorf("underlay 无响应（基础协议 outbound 未承载流量）")
-		}
-		attempt := remaining
-		if attempt > 4*time.Second {
-			attempt = 4 * time.Second
-		}
-		err := probeUnderlayOnce(ctx, port, attempt)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
-	}
-}
-
-func probeUnderlayOnce(ctx context.Context, port int, timeout time.Duration) error {
-	conn, err := socks5Dial(ctx, port, underlayProbeHost, timeout)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	host, _, _ := net.SplitHostPort(underlayProbeHost)
-	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host); err != nil {
-		return fmt.Errorf("underlay 写入失败: %w", err)
-	}
-	line, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil {
-		return fmt.Errorf("underlay 无响应（基础协议 outbound 未承载流量）: %w", err)
-	}
-	if !strings.HasPrefix(line, "HTTP/") {
-		return fmt.Errorf("underlay 响应异常: %q", strings.TrimSpace(line))
-	}
-	return nil
-}
-
-// socks5Dial opens a no-auth SOCKS5 connection through the localhost SOCKS at
-// socksPort to addr ("host:port"), sending the host as a domain name so the exit
-// resolves it (SOCKS5h) — the probe then never depends on the host's resolver.
-func socks5Dial(ctx context.Context, socksPort int, addr string, timeout time.Duration) (net.Conn, error) {
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, fmt.Errorf("probe addr %q: %w", addr, err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return nil, fmt.Errorf("probe addr %q: %w", addr, err)
-	}
-	if host == "" || len(host) > 255 {
-		return nil, fmt.Errorf("probe host %q invalid", host)
-	}
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
-	if err != nil {
-		return nil, fmt.Errorf("连接 underlay SOCKS 失败: %w", err)
-	}
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	// Greeting: VER=5, NMETHODS=1, METHODS=[0x00] (no auth).
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	var greeting [2]byte
-	if _, err := io.ReadFull(conn, greeting[:]); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("underlay SOCKS 无响应: %w", err)
-	}
-	if greeting[0] != 0x05 || greeting[1] != 0x00 {
-		conn.Close()
-		return nil, fmt.Errorf("underlay SOCKS 未接受无认证 (% x)", greeting[:])
-	}
-	// CONNECT host:port. IP literals use ATYP 0x01/0x04 so the probe never
-	// asks the tunnel's DNS to resolve an address it already has; names keep
-	// the original SOCKS5h behaviour.
-	var req []byte
-	if addr, aerr := netip.ParseAddr(host); aerr == nil {
-		if addr.Is4() {
-			req = []byte{0x05, 0x01, 0x00, 0x01}
-			a := addr.As4()
-			req = append(req, a[:]...)
-		} else {
-			req = []byte{0x05, 0x01, 0x00, 0x04}
-			a := addr.As16()
-			req = append(req, a[:]...)
-		}
-	} else {
-		req = []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
-		req = append(req, host...)
-	}
-	req = append(req, byte(port>>8), byte(port))
-	if _, err := conn.Write(req); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	var head [4]byte
-	if _, err := io.ReadFull(conn, head[:]); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("underlay CONNECT 无响应: %w", err)
-	}
-	if head[1] != 0x00 {
-		conn.Close()
-		return nil, fmt.Errorf("underlay 拒绝 CONNECT (SOCKS code %d)", head[1])
-	}
-	// Drain the bound address that follows the reply head.
-	var skip int
-	switch head[3] {
-	case 0x01:
-		skip = 4 + 2
-	case 0x04:
-		skip = 16 + 2
-	case 0x03:
-		var l [1]byte
-		if _, err := io.ReadFull(conn, l[:]); err != nil {
-			conn.Close()
-			return nil, err
-		}
-		skip = int(l[0]) + 2
-	default:
-		conn.Close()
-		return nil, fmt.Errorf("underlay 响应地址类型未知 (%d)", head[3])
-	}
-	if _, err := io.ReadFull(conn, make([]byte, skip)); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
-}
-
-// startAndVerify renders the config for one endpoint, starts the core, and
-// proves the tunnel passes traffic through the local mixed port — all BEFORE
-// the system proxy is touched, so the host is never pointed at a tunnel that
-// does not pass traffic. Only after the data plane is verified is the proxy
-// set (and a blocked proxy edit degrades to a warning, never a teardown of a
-// working tunnel). On verification failure the core is stopped and nothing
-// host-side was mutated, so the candidate loop retries on a clean machine.
-// The optional afterReady hook runs once the core is listening but before the
-// data plane is verified: the Psiphon exit uses it to bring its sidecar up (and
-// wait for a real tunnel) so the verification below already exercises the final
-// egress. Every non-Psiphon caller passes nil and the flow is unchanged.
 func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run protoRun, bin, cDir, label string, afterReady func() error) (clientState, error) {
 	// Last gate before anything is rendered. The build ships no device identity,
 	// so a repair in a process that never connected (app restarted with
@@ -1853,72 +1640,8 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		}
 	}
 
-	// mihomo listening says nothing about the tunnel: with a dead endpoint the
-	// proxy accepts CONNECT, the dial through the dark tunnel times out, and
-	// every page fails. Only completed round-trips through the mixed port
-	// (HTTPS, DNS via the hostname, optional IPv6, exit IP) prove it. The
-	// system proxy is still untouched here — a failed candidate leaves no
-	// host mutation to undo.
-	probe, perr := verifyTunnel(opts, func(msg string) { stageMsg(fmt.Sprintf("[%s] %s", label, msg)) })
-	if perr != nil {
-		_ = c.Stop()
-		return clientState{}, fmt.Errorf("数据面验证失败: %w", perr)
-	}
-
-	// A relay that passed every data-plane check can still be unusable: the
-	// verification transfer also measured its throughput, and a VPN Gate relay
-	// under the floor makes every page crawl. Remember the measurement for the
-	// picker's ranking, then rotate — bounded by the loop, so a network where
-	// every relay is slow still ends connected instead of failing.
-	if opts.openvpnMode && opts.openvpnNode != nil && probe.MeasuredBps > 0 {
-		bps := probe.MeasuredBps
-		rememberVPNGateSpeed(opts.openvpnNode.id(), bps)
-		stageMsg(fmt.Sprintf("[%s] 出口实测速度 ≈ %d KB/s", label, bps/1024))
-		// A pinned relay is the user's choice: report its speed, never rotate
-		// away from it on speed alone. Say why it is slow when it is, though —
-		// otherwise "为什么这么慢" has no answer in the log.
-		if opts.openvpnNodePin != "" && bps < openvpnMinBps {
-			stageMsg(fmt.Sprintf("[%s] 固定节点偏慢（≈%d KB/s，低于 %d KB/s）；取消固定可自动选更快的出口",
-				label, bps/1024, openvpnMinBps/1024))
-		}
-		if opts.openvpnSpeedGate && opts.openvpnNodePin == "" && bps < openvpnMinBps {
-			if !opts.openvpnAcceptSlow {
-				_ = c.Stop()
-				return clientState{}, &slowRelayError{bps: bps}
-			}
-			stageMsg(fmt.Sprintf("[%s] 出口偏慢（低于 %d KB/s），但已无更快的候选，保留当前连接", label, openvpnMinBps/1024))
-		}
-	}
-
-	// A plain WARP/MASQUE endpoint can pass the small payload check yet
-	// deliver only a few tens of KB/s. The picker ranked it by ping alone,
-	// so rotate to another cached endpoint instead of calling that a usable
-	// connection. Bounded: after warpSpeedRetries rejects the rest of the
-	// candidates are accepted, so a genuinely slow network still connects.
-	if opts.speedGate && !opts.openvpnMode && !opts.psiphonMode &&
-		opts.pick == "" && !opts.acceptSlowWarp &&
-		probe.MeasuredBps > 0 && probe.MeasuredBps < warpMinBps {
-		bps := probe.MeasuredBps
-		// A 128 KiB probe sits inside TCP slow start; a healthy endpoint can
-		// look slow there. Confirm with a larger transfer on the now-warm
-		// tunnel before giving up on a working endpoint.
-		if confirm := measureDownBps(opts.mixedPort, warpConfirmBytes, warpConfirmTimeout); confirm >= warpMinBps {
-			bps = confirm
-			probe.MeasuredBps = confirm
-			stageMsg(fmt.Sprintf("[%s] 复测下行 ≈ %d KB/s，端点正常", label, confirm/1024))
-		} else {
-			if confirm > 0 {
-				bps = confirm
-			}
-			stageMsg(fmt.Sprintf("[%s] 下行实测 ≈ %d KB/s，低于 %d KB/s，换端点…", label, bps/1024, warpMinBps/1024))
-			_ = c.Stop()
-			return clientState{}, &slowWarpError{bps: bps}
-		}
-	}
-	if probe.MeasuredBps > 0 {
-		stageMsg(fmt.Sprintf("[%s] 下行实测 ≈ %d KB/s", label, probe.MeasuredBps/1024))
-	}
-
+	// The local core /version readiness check above and protocol handshakes are
+	// sufficient; no public-site ping or speed download gates connection success.
 	// The user-facing protocol: a dialer-proxy chain is WARP-in-WARP or MASQUE
 	// in MASQUE, not the carrier it happens to be rendered as.
 	protoName := run.name
@@ -1960,7 +1683,6 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		DomainDirect: strings.Join(opts.domainDirect, ","),
 		DomainProxy:  strings.Join(opts.domainProxy, ","),
 	}
-	state.MeasuredBps = probe.MeasuredBps
 	// The exit descriptor travels in state: health repair rebuilds the session
 	// from state.json alone, and without the relay it would silently drop the
 	// OpenVPN exit and reconnect to the bare underlay.
@@ -1981,28 +1703,11 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		state.Colo = ""
 		state.NodeCity = ""
 	}
-	// The exit IP may legitimately stay empty when every probe URL refuses
-	// this egress (CN nodes 403 speed.cloudflare.com): the round-trip itself
-	// proved the tunnel. The status loop keeps filling the fields in live.
-	state.ExitIP = probe.ExitIP
-	state.ExitIPv6 = probe.ExitIPv6
-	if probe.Country != "" {
-		state.Country = probe.Country
-	} else if probe.ExitIP != "" && !opts.openvpnMode {
-		if cc := lookupCountryMMDB(probe.ExitIP); cc != "" {
-			state.Country = cc
-		}
-	}
+	// A selected Psiphon region is local metadata from the required server list;
+	// no public exit-IP/ISP lookup is performed.
 	if state.Country == "" && opts.psiphonMode && opts.psiphonRegion != "" {
 		state.Country = opts.psiphonRegion
 	}
-	if probe.Colo != "" {
-		state.Colo = probe.Colo
-	}
-	if probe.NodeCity != "" {
-		state.NodeCity = probe.NodeCity
-	}
-
 	// Data plane proven — now, and only now, point the host at the tunnel.
 	// TUN mode leaves the proxy untouched (the tun device routes everything),
 	// and -no-proxy skips the WinINET edit entirely (manual/headless setups
@@ -2301,97 +2006,33 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 // anything: an endpoint torn down after connect leaves connected:true in the
 // file while every page the user opens times out, which is exactly the report
 // this command must never give.
-func runStatusCmd(ctx context.Context, opts options) error {
+func runStatusCmd(_ context.Context, _ options) error {
 	state, err := loadState()
 	if err != nil {
 		return err
 	}
-	// A live run can report the current exit even if state was lost.
-	if state.Connected && state.MixedPort > 0 {
-		// A connected session must never be left unattended, and status is the
-		// one command run against a session that may have gone wrong: if the
-		// guard is gone (killed, crashed, its claim stale), a successor starts
-		// here. No-op when the session already has an owner.
-		ensureSessionGuard(state)
-		if probe, perr := fetchSessionProbe(state.MixedPort, state.Family); perr == nil {
-			state.ExitIP = probe.ExitIP
-			if probe.ExitIPv6 != "" {
-				state.ExitIPv6 = probe.ExitIPv6
-			}
-			if probe.Country != "" {
-				state.Country = probe.Country
-			}
-			if probe.Colo != "" {
-				state.Colo = probe.Colo
-			}
-		} else {
-			// The file says connected and the data plane says nothing - say
-			// both, and say it in the status line, not only afterwards.
-			fmt.Fprintln(os.Stdout, "connected (tunnel up, INTERNET UNAVAILABLE)")
-			fmt.Fprintf(os.Stdout, "  %-18s %v\n", "data-plane", perr)
-			fmt.Fprintf(os.Stdout, "  %-18s %s\n", "hint", "端点可能已失效，运行 disconnect 后重新 connect 会自动换端点")
-			rows := [][2]string{
-				{"session", state.sessionLabel()},
-				{"protocol", state.Proto},
-				{"endpoint", state.Endpoint},
-				{"relay", relayRow(state)},
-				{"mixed port", strconv.Itoa(state.MixedPort)},
-			}
-			for _, r := range rows {
-				if r[1] == "" || r[1] == "?" {
-					continue
-				}
-				fmt.Fprintf(os.Stdout, "  %-18s %s\n", r[0], r[1])
-			}
-			return nil
-		}
+	if state.Connected && (state.APIPort <= 0 || !core.ControllerReady(state.APIPort)) {
+		state.Connected = false
 	}
+	state.ExitIP, state.ExitIPv6 = "", ""
 	fmt.Fprintln(os.Stdout, state.statusLine())
 	if state.Connected {
 		rows := [][2]string{
-			{"session", state.sessionLabel()},
-			{"protocol", state.Proto},
-			{"endpoint", state.Endpoint},
-			{"relay", relayRow(state)},
-			{"exit IP", state.ExitIP},
-			{"exit IPv6", distinctExitIPv6(state)},
-			{"country", state.Country},
-			{"colo", state.Colo},
-			{"node city", state.NodeCity},
+			{"session", state.sessionLabel()}, {"protocol", state.Proto}, {"endpoint", state.Endpoint},
+			{"relay", relayRow(state)}, {"country", state.Country}, {"colo", state.Colo},
 			{"endpoint latency", latencyStr(time.Duration(state.LatencyMS) * time.Millisecond)},
-			{"in-tunnel latency", latencyStr(time.Duration(state.TunLatMS) * time.Millisecond)},
-			{"mixed port", strconv.Itoa(state.MixedPort)},
-			{"tun", strconv.FormatBool(state.TUN)},
+			{"mixed port", strconv.Itoa(state.MixedPort)}, {"tun", strconv.FormatBool(state.TUN)},
 			{"started", state.StartedAt},
 		}
-		for _, r := range rows {
-			if r[1] == "" || r[1] == "?" {
-				continue
+		for _, row := range rows {
+			if row[1] != "" && row[1] != "?" {
+				fmt.Fprintf(os.Stdout, "  %-18s %s\n", row[0], row[1])
 			}
-			fmt.Fprintf(os.Stdout, "  %-18s %s\n", r[0], r[1])
 		}
 	}
 	return nil
 }
 
-// runFixTunCmd removes the wintun adapters that crashed TUN sessions left
-// behind.
-//
-// Why they pile up: sing-tun derives the device GUID from the adapter name by
-// MD5, so reusing a name after a crash collides with the phantom node the crash
-// left in the registry. newTunDeviceName() dodges that by minting a fresh
-// XEHN-xxxxxx per connect — which means every crash permanently leaves one
-// adapter nobody will ever open again. Nothing removed them, so they accumulate
-// as 本地连接 N in Network Connections until the list is unusable.
-//
-// Two safety rules, both deliberate:
-//
-//   - Never touch the machine while a session is up. `pnputil /remove-device`
-//     on a device the live core holds open rips the interface out from under
-//     it mid-session; the core then logs "Start TUN listening error" and keeps
-//     serving a mixed port that routes nothing.
-//   - List first, delete only with -y. This is a destructive machine-wide edit
-//     and the user should see what is about to go.
 func runFixTunCmd(ctx context.Context, opts options) error {
 	// fix-tun is normally started through a UAC prompt, which gives it a fresh
 	// console that closes the moment it exits — so whatever it printed is gone
@@ -2515,3 +2156,108 @@ func runListCmd(ctx context.Context, opts options) error {
 	}
 	return nil
 }
+
+// socks5Dial opens a no-auth SOCKS5 connection through the localhost SOCKS at
+// socksPort to addr ("host:port"), sending the host as a domain name so the exit
+// resolves it (SOCKS5h) — the probe then never depends on the host's resolver.
+
+func socks5Dial(ctx context.Context, socksPort int, addr string, timeout time.Duration) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("probe addr %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, fmt.Errorf("probe addr %q: %w", addr, err)
+	}
+	if host == "" || len(host) > 255 {
+		return nil, fmt.Errorf("probe host %q invalid", host)
+	}
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
+	if err != nil {
+		return nil, fmt.Errorf("连接 underlay SOCKS 失败: %w", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	// Greeting: VER=5, NMETHODS=1, METHODS=[0x00] (no auth).
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	var greeting [2]byte
+	if _, err := io.ReadFull(conn, greeting[:]); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("underlay SOCKS 无响应: %w", err)
+	}
+	if greeting[0] != 0x05 || greeting[1] != 0x00 {
+		conn.Close()
+		return nil, fmt.Errorf("underlay SOCKS 未接受无认证 (% x)", greeting[:])
+	}
+	// CONNECT host:port. IP literals use ATYP 0x01/0x04 so the probe never
+	// asks the tunnel's DNS to resolve an address it already has; names keep
+	// the original SOCKS5h behaviour.
+	var req []byte
+	if addr, aerr := netip.ParseAddr(host); aerr == nil {
+		if addr.Is4() {
+			req = []byte{0x05, 0x01, 0x00, 0x01}
+			a := addr.As4()
+			req = append(req, a[:]...)
+		} else {
+			req = []byte{0x05, 0x01, 0x00, 0x04}
+			a := addr.As16()
+			req = append(req, a[:]...)
+		}
+	} else {
+		req = []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
+		req = append(req, host...)
+	}
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := conn.Write(req); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	var head [4]byte
+	if _, err := io.ReadFull(conn, head[:]); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("underlay CONNECT 无响应: %w", err)
+	}
+	if head[1] != 0x00 {
+		conn.Close()
+		return nil, fmt.Errorf("underlay 拒绝 CONNECT (SOCKS code %d)", head[1])
+	}
+	// Drain the bound address that follows the reply head.
+	var skip int
+	switch head[3] {
+	case 0x01:
+		skip = 4 + 2
+	case 0x04:
+		skip = 16 + 2
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(conn, l[:]); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		skip = int(l[0]) + 2
+	default:
+		conn.Close()
+		return nil, fmt.Errorf("underlay 响应地址类型未知 (%d)", head[3])
+	}
+	if _, err := io.ReadFull(conn, make([]byte, skip)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// startAndVerify renders the config for one endpoint, starts the core, and
+// proves the tunnel passes traffic through the local mixed port — all BEFORE
+// the system proxy is touched, so the host is never pointed at a tunnel that
+// does not pass traffic. Only after the data plane is verified is the proxy
+// set (and a blocked proxy edit degrades to a warning, never a teardown of a
+// working tunnel). On verification failure the core is stopped and nothing
+// host-side was mutated, so the candidate loop retries on a clean machine.
+// The optional afterReady hook runs once the core is listening but before the
+// data plane is verified: the Psiphon exit uses it to bring its sidecar up (and
+// wait for a real tunnel) so the verification below already exercises the final
+// egress. Every non-Psiphon caller passes nil and the flow is unchanged.
