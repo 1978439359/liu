@@ -14,7 +14,7 @@ import (
 
 // 这个包是从 warpscout 的 CLI 搬过来的：它按「一个进程只跑一次扫描/一条隧道」
 // 的假设把配置和账号存成了包级变量。安卓 App 也是单会话，所以保留这个形状，
-// 但要**显式**地在会话开始前 Configure、结束后 Reset，否则 metaAddr / trap 这类
+// 但要**显式**地在会话开始前 Configure、结束后 Reset，否则 trap 这类
 // 运行时缓教会把上一次会话的出口带进下一次。
 //
 // 协议家族都搬进来了：WG / AWG（tunnel.go）、MASQUE / MASQUE-H2（masque.go）、
@@ -59,8 +59,8 @@ var (
 // SetCredsPaths 只设置凭据文件路径，不碰任何会话状态。
 //
 // 给「连接前预注册账号」用：那里只需要知道 masque.json 在哪，之前却调了
-// 完整的 Apply(Config{})，顺手把 metaAddr / outer / masqueNest 全清了。清掉
-// metaAddr 的后果是出口验证必须重新做一次 DNS 解析，而解析在 WARP 刚起来时
+// 完整的 Apply(Config{})，顺手把 outer / masqueNest 全清了。清掉
+// metaAddr 的后果是连接 readiness 仍按当前会话执行，而解析在 WARP 刚起来时
 // 经常失败 —— 于是一条好隧道被判定成「数据面不通」。
 func SetCredsPaths(masque, masqueOuter, outer string) {
 	masqueCredsFile = masque
@@ -74,7 +74,6 @@ func SetCredsPaths(masque, masqueOuter, outer string) {
 // outer / masqueNest / metaAddr 这些指针。下一次连接如果复用了它们，上游的 UDP
 // 会被塞进一条已经关闭的 netstack —— 表现就是「握手成功、数据面全不通」。
 func ResetTransient() {
-	metaAddr.Store(nil)
 	pingAddr.Store(nil)
 	masqueNest.Store(nil)
 	outer = nil
@@ -92,9 +91,8 @@ func Apply(c Config) {
 	masqueNest.Store(nil)
 
 	// 每个会话都必须重置的东西。
-	// metaAddr / pingAddr 是包级 atomic 缓存，跨会话不清会把上一次的出口元数据
+	// pingAddr 是包级 atomic 缓存，跨会话不清会把上一次的endpoint DNS cache
 	// 带进下一次（桌面版踩过：换了账号却复用了旧出口）。
-	metaAddr.Store(nil)
 	pingAddr.Store(nil)
 	scanInterface = ""
 	scanSourceIP = netip.Addr{}

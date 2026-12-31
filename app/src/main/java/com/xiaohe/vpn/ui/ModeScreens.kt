@@ -45,7 +45,6 @@ import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -135,7 +134,7 @@ fun ModeScreen(
         if (testing) return
         testing = true
         busyNote = if (withDelay) {
-            tr(lang, "刷新订阅并测延迟…", "Refreshing & testing…")
+            tr(lang, "刷新订阅…", "Refreshing…")
         } else {
             tr(lang, "刷新订阅…", "Refreshing…")
         }
@@ -143,7 +142,7 @@ fun ModeScreen(
             val tick = launch { pollNodesWhileTesting() }
             val changed = withContext(Dispatchers.IO) {
                 runCatching { EngineBridge.prepareSubNodesNow(ctx) }
-                if (withDelay) EngineBridge.testSubNodeDelays(ctx) else ""
+                ""
             }
             tick.cancel()
             testing = false
@@ -407,7 +406,7 @@ fun ModeScreen(
                                 active = src.id in activeIds,
                                 onClick = { toggleActive(src.id) },
                                 onRefresh = { refreshAll(false) },
-                                onTestDelay = { runDelayTest() },
+                                onTestDelay = {},
                                 onToggleHideDead = {
                                     saveSources(sources.map {
                                         if (it.id == src.id) it.copy(hideDead = !it.hideDead) else it
@@ -450,7 +449,7 @@ fun ModeScreen(
                         )
                         TextButton(
                             enabled = !testing && sources.isNotEmpty(),
-                            onClick = { runDelayTest() },
+                            onClick = { },
                         ) {
                             Text(
                                 if (testing) tr(lang, "测试中…", "Testing…")
@@ -698,38 +697,14 @@ private fun SubSourceCard(
                     DropdownMenuItem(
                         text = { Text(tr(lang, "删除", "Delete")) },
                         leadingIcon = { Icon(Icons.Filled.Delete, null) },
-                        onClick = { menu = false; confirmDelete = true },
+                        onClick = { menu = false; onDelete() },
                     )
                 }
             }
         }
     }
 
-    if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text(tr(lang, "删除订阅", "Delete subscription")) },
-            text = {
-                Text(
-                    tr(
-                        lang,
-                        "删除「${src.name}」并移除其节点？",
-                        "Delete \"${src.name}\" and its nodes?",
-                    ),
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { confirmDelete = false; onDelete() }) {
-                    Text(tr(lang, "删除", "Delete"), color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) {
-                    Text(tr(lang, "取消", "Cancel"))
-                }
-            },
-        )
-    }
+
 }
 
 @Composable
@@ -742,56 +717,22 @@ private fun SubSourceDialog(
     var name by remember { mutableStateOf(seed?.name ?: "") }
     var url by remember { mutableStateOf(seed?.url ?: "") }
     var ageSecret by remember { mutableStateOf(seed?.ageSecret ?: "") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                if (seed == null) tr(lang, "添加订阅", "Add subscription")
-                else tr(lang, "编辑订阅", "Edit subscription"),
-            )
-        },
-        text = {
-            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text(tr(lang, "名称", "Name")) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(AppRadius.Control),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    label = { Text(tr(lang, "链接或内容", "URL or content")) },
-                    minLines = 2,
-                    maxLines = 4,
-                    shape = RoundedCornerShape(AppRadius.Control),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = ageSecret,
-                    onValueChange = { ageSecret = it },
-                    label = { Text(tr(lang, "age 私钥（可选）", "age key (optional)")) },
-                    placeholder = { Text("AGE-SECRET-KEY-1…") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(AppRadius.Control),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = url.isNotBlank(),
-                onClick = { onConfirm(name.trim(), url.trim(), ageSecret.trim()) },
-            ) { Text(tr(lang, "保存", "Save")) }
-        },
-        dismissButton = {
+    MinimalBottomSheet(
+        title = if (seed == null) tr(lang, "添加订阅", "Add subscription") else tr(lang, "编辑订阅", "Edit subscription"),
+        onDismiss = onDismiss,
+        actions = {
             TextButton(onClick = onDismiss) { Text(tr(lang, "取消", "Cancel")) }
+            TextButton(onClick = { onConfirm(name, url, ageSecret) }) { Text(tr(lang, "保存", "Save")) }
         },
-    )
+    ) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()).padding(16.dp)) {
+            OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(tr(lang, "名称", "Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text(tr(lang, "链接或内容", "URL or content")) }, minLines = 2, maxLines = 4, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(value = ageSecret, onValueChange = { ageSecret = it }, label = { Text(tr(lang, "age 私钥（可选）", "age key (optional)")) }, placeholder = { Text("AGE-SECRET-KEY-1…") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        }
+    }
 }
 
 @Composable

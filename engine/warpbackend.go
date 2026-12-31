@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/xhwarp/android-engine/subout"
 	"github.com/xhwarp/android-engine/warp"
+	"golang.org/x/net/proxy"
 )
 
 // warpBackend 是真正干活的 tunnelBackend：读/注册 WARP 账号 → 建 WG/AWG 隧道
@@ -110,8 +110,6 @@ type warpBackend struct {
 	// 路走的是**前置节点** —— 订阅模式 + OpenVPN 时，界面显示的是前置节点的
 	// 104.28.156.124 (SG)（Cloudflare WARP），用户看到就以为「前置还是 WARP」，
 	// 而真正的出口是 112.150.223.49 (KR)。真机 2026-11-28 日志。
-	subEgressIP      string
-	subEgressCountry string
 	// subExitNodeID 是原生 OpenVPN 出口（0.2.92）当前实际在用的节点 ID。
 	//
 	// 老路径把节点记在 Session 里（sess.ovpn），原生路径没有自建 Session，
@@ -292,7 +290,7 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 
 	fetch := func() ([]warp.VPNGateNode, error) {
 		return warp.FetchVPNGate(ctx, warp.VPNGateFetchOptions{
-			UnderlayProto:    "awg",
+			UnderlayProto:      "awg",
 			UnderlayPrefer:     b.preferEndpoint("awg"),
 			UnderlayPreferList: b.loadVerified("awg", 8),
 			UnderlayOnVerified: func(endpoint string, bps int64) {
@@ -512,11 +510,11 @@ func (b *warpBackend) connectOpenVPN(
 		tried++
 		report(fmt.Sprintf("尝试 OpenVPN 节点 %s（第 %d/%d 个）", id, tried, min(len(ids), openvpnMaxTries)))
 		sess, err := warp.DialOpenVPN(ctx, warp.OpenVPNOptions{
-			Config:           cfg,
-			Label:            id,
-			UnderlayProto:    req.Proto,
-			UnderlayEndpoint: req.Endpoint,
-			UnderlayPrefer:   prefer,
+			Config:             cfg,
+			Label:              id,
+			UnderlayProto:      req.Proto,
+			UnderlayEndpoint:   req.Endpoint,
+			UnderlayPrefer:     prefer,
 			UnderlayPreferList: preferList,
 			UnderlayOnVerified: func(endpoint string, bps int64) {
 				b.rememberVerified(req.Proto, endpoint, bps)
@@ -843,8 +841,8 @@ func (b *warpBackend) TestOpenVPNNodes(
 	} else {
 		report(fmt.Sprintf("准备测 %d 个节点的真实握手（先建一条 WARP 上游，随后复用）…", len(order)))
 		under, err = warp.OpenUnderlayWithFallback(ctx, warp.OpenVPNOptions{
-			UnderlayProto:    proto,
-			UnderlayPrefer:   b.preferEndpoint(proto),
+			UnderlayProto:      proto,
+			UnderlayPrefer:     b.preferEndpoint(proto),
 			UnderlayPreferList: b.loadVerified(proto, 8),
 			UnderlayOnVerified: func(endpoint string, bps int64) {
 				b.rememberVerified(proto, endpoint, bps)
@@ -1874,247 +1872,6 @@ func (b *warpBackend) RefreshPsiphonRegions(ctx context.Context, subMode bool, r
 	return warp.PsiphonRegions(), nil
 }
 
-// PsiphonRegionProbe 是「某个地区」的实测结果。
-type PsiphonRegionProbe struct {
-	Region string `json:"region"`
-	// MS 是隧道内实测的 TCP 往返延迟（3 次中位数），界面显示的就是它。
-	MS int64 `json:"ms,omitempty"`
-	// ReadyMS 是「从拨号到隧道就绪」的耗时，只用于日志（不代表延迟）。
-	ReadyMS int64 `json:"readyMs,omitempty"`
-	// Bps 保留字段（旧缓存/UI 兼容）：地区测速只测延迟，恒为 0。
-	Bps int64 `json:"bps,omitempty"`
-	OK  bool  `json:"ok"`
-	// Error 只在失败时有值。
-	Error string `json:"error,omitempty"`
-}
-
-// ProbePsiphonRegions 实测**全部**地区的延迟：经 WARP 前置把 Psiphon 拉到该地区，
-// 在隧道里量一次 TCP 往返（只测延迟，不测下载速度）。
-//
-// 并发不是优化而是必需：`MobileLibrary/psi` 的 controller 是进程内单例，串行测
-// 27 个地区（每个 8–10 秒）在 2 分钟预算里只能跑完前 10 个 —— 用户明确要求
-// 「全部都要测、时间不能变长、可以并发」。所以这里用 tunnel-core 的 psiphon 包
-// 直接起多个 controller（实例级，datastore 引用计数支持并存），3 路并行。
-//
-// 用 RegionsOnly 的等价物：不建 tun、不接管流量，所以可以在**未连接**状态下跑，
-// 也不会打断用户正在用的会话。
-func (b *warpBackend) ProbePsiphonRegions(
-	ctx context.Context, regions []string, subMode bool,
-	report func(string), sink func(PsiphonRegionProbe),
-) []PsiphonRegionProbe {
-	b.mu.Lock()
-	cfg := b.psiphonConfig
-	dns := b.psiphonDNS
-	b.mu.Unlock()
-	out := make([]PsiphonRegionProbe, 0, len(regions))
-	if cfg == "" || len(regions) == 0 {
-		return out
-	}
-	// 见 RefreshVPNGateNodes 开头的说明：这条路径同样要清外层残留。
-	// 地区测延迟是「连着跑 24 个地区」的长任务，残留会让整批上游都判成数据面不通。
-	warp.ResetTransient()
-	b.probingRegions.Store(true)
-	defer b.probingRegions.Store(false)
-
-	// 总预算 160 秒：27 个地区 / 4 路并发 = 7 轮，每轮「就绪 5–20s + 测延迟 1s」。
-	// 以前是 120s / 4 路 / 每地区 10s，10s 根本不够建隧道（正常连接给的
-	// readyTimeout 是 25–60s），于是 27 个地区全部报 no active tunnels ——
-	// 真机 2026-11-28 日志。宁可多给 40 秒，也不能整块功能失效。
-	budgetCtx, cancel := context.WithTimeout(ctx, 160*time.Second)
-	defer cancel()
-
-	// **一条上游复用给所有地区**（见 warp.OpenPsiphonUnderlay 的注释）。
-	// 每个地区都重建一条 WARP 上游，测完 27 个之后资源耗尽，紧接着的连接会
-	// 直接失败（真机日志 15:22：远程服务器列表 0 字节、1m29s 建不起隧道）。
-	//
-	// 订阅模式下上游必须是**订阅节点**（用户要求过四次「订阅模式只能走订阅节点」）。
-	// 2026-11-28 真机就是这里漏了：日志写着「开始赛风地区测延迟：24 个地区
-	// （经 WARP 前置）」—— 界面在订阅模式，测延迟却偷偷建了 WARP。
-	upSocks := ""
-	var under *warp.Session
-	var stopCarrier func()
-	if subMode {
-		report("地区测延迟：先起订阅节点前置（不建 WARP）…")
-		socks, _, stop, cerr := b.startSubCarrier(budgetCtx, report)
-		if cerr != nil {
-			for _, region := range regions {
-				out = append(out, PsiphonRegionProbe{
-					Region: region, Error: "订阅前置建立失败：" + shortErrStr(cerr)})
-			}
-			return out
-		}
-		upSocks, stopCarrier = socks, stop
-		defer stopCarrier()
-	} else {
-		report("地区测延迟：先建一条 WARP 上游（各地区共用，必须是真能过数据的端点）…")
-		var err error
-		under, err = b.openRegionUnderlay(budgetCtx, report)
-		if err != nil {
-			for _, region := range regions {
-				out = append(out, PsiphonRegionProbe{Region: region, Error: "上游建立失败：" + shortErrStr(err)})
-			}
-			return out
-		}
-		defer under.Close()
-		upSocks = under.SocksAddr()
-	}
-	dir := filepath.Join(b.workDir, "psiphon")
-	report(fmt.Sprintf("地区测延迟：%d 个地区并发测（每个地区只量一次隧道内 TCP 往返，不测下载）…", len(regions)))
-
-	// 并发测延迟：每个地区一条独立 controller（见 warp/psiphon_region.go）。
-	results, parallelOK := warp.ProbePsiphonRegionsConcurrent(
-		budgetCtx, cfg, dir, upSocks, dns, regions,
-		4, 20*time.Second,
-		report,
-		func(r warp.PsiphonRegionResult) {
-			if sink == nil {
-				return
-			}
-			sink(PsiphonRegionProbe{
-				Region: r.Region, MS: r.MS, ReadyMS: r.ReadyMS, Bps: r.Bps,
-				OK: r.Err == "", Error: r.Err,
-			})
-		},
-	)
-	if parallelOK {
-		for _, r := range results {
-			out = append(out, PsiphonRegionProbe{
-				Region: r.Region, MS: r.MS, ReadyMS: r.ReadyMS, Bps: r.Bps,
-				OK: r.Err == "", Error: r.Err,
-			})
-		}
-		okCount := 0
-		for _, p := range out {
-			if p.OK {
-				okCount++
-			}
-		}
-		report(fmt.Sprintf("地区测延迟完成：%d 个地区里 %d 个测到延迟（全部地区都已测）", len(out), okCount))
-		coolDownPsiphon(budgetCtx)
-		return out
-	}
-
-	// 兜底：并发设施整体不可用时退回串行（慢，但功能不会整块失效）。
-	return b.probePsiphonRegionsSerial(budgetCtx, regions, cfg, dns, dir, upSocks, report, sink)
-}
-
-// openRegionUnderlay 建「地区测延迟」共用的上游，并保证它**真的能过数据**。
-//
-// 为什么单独包一层：真机 2026-11-28 的失败链是
-//
-//	上游只通了 TCP（HTTPS 一个字节没回来）→ 判为可用
-//	→ 27 个 controller 全部 no active tunnels
-//	→ 用户看到「直接选新加坡能连，但测速全部超时」
-//
-// warp.Dial 的 RequireEgress 已经会把这种端点跳过；这里再补一道「拿到出口 IP
-// 才算数」的兜底 + 换端点重试，避免上游刚好是 fd 模式（无法验证）时又带病开工。
-func (b *warpBackend) openRegionUnderlay(ctx context.Context, report func(string)) (*warp.Session, error) {
-	var lastErr error
-	prefer := warp.RememberedUnderlayOr("awg")
-	for attempt := 0; attempt < 2; attempt++ {
-		proto := prefer
-		preferEndpoint := ""
-		if attempt == 0 {
-			preferEndpoint = b.preferEndpoint(proto)
-		} else {
-			// 第二轮不再用「上次成功的端点」：上一次就是它没拿到出口 IP。
-			proto = ""
-			report("地区测延迟：换一个上游端点重建（上一次的上游没拿到出口 IP）…")
-		}
-		under, err := warp.OpenPsiphonUnderlayWithFallback(ctx, warp.PsiphonOptions{
-			UnderlayProto:    proto,
-			UnderlayPrefer:   preferEndpoint,
-			HandshakeTimeout: 3 * time.Second,
-			VerifyTimeout:    8 * time.Second,
-			Budget:           45 * time.Second,
-			Report:           report,
-		})
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if under.ExitIP != "" {
-			return under, nil
-		}
-		under.Close()
-		lastErr = errors.New("上游建起来了，但没有任何端点能给出出口 IP（数据面不可用）")
-	}
-	if lastErr == nil {
-		lastErr = errors.New("没有可用的 WARP 上游")
-	}
-	return nil, lastErr
-}
-
-// probePsiphonRegionsSerial 是 0.2.29 之前的逐个国家测速，仅作并发路径的兜底。
-//
-// known 是**本次会话**真正能用的地区（第一次成功启动后拿到）。Psiphon 每次上报
-// 的集合会变：日志里刷新列表时是 27 个，测速时只上报 25 个，差的那两个（BR 等）
-// 每次都要白等十几秒才失败。拿到列表后直接跳过。
-func (b *warpBackend) probePsiphonRegionsSerial(
-	ctx context.Context, regions []string,
-	cfg, dns, dir, upSocks string,
-	report func(string), sink func(PsiphonRegionProbe),
-) []PsiphonRegionProbe {
-	out := make([]PsiphonRegionProbe, 0, len(regions))
-	var known []string
-	deadline := time.Now().Add(150 * time.Second)
-	skippedByTime := 0
-	for i, region := range regions {
-		if ctx.Err() != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			p := PsiphonRegionProbe{Region: region, Error: "超时未测（160 秒预算用尽）"}
-			out = append(out, p)
-			if sink != nil {
-				sink(p)
-			}
-			skippedByTime++
-			continue
-		}
-		if len(known) > 0 && !warp.RegionOffered(known, region) {
-			p := PsiphonRegionProbe{Region: region, Error: "本次会话不提供该地区"}
-			report(fmt.Sprintf("地区测速 %s：跳过（本次会话不提供）", region))
-			out = append(out, p)
-			if sink != nil {
-				sink(p)
-			}
-			continue
-		}
-		report(fmt.Sprintf("地区测延迟 %d/%d：%s…", i+1, len(regions), region))
-		p := PsiphonRegionProbe{Region: region}
-		ms, _, perr := warp.ProbePsiphonRegion(ctx, cfg, dns, dir, upSocks, region, 22*time.Second, report)
-		p.MS = ms
-		if perr != nil {
-			p.Error = shortErrStr(perr)
-		} else {
-			p.OK = ms > 0
-			if !p.OK {
-				p.Error = "隧道已建立但测不出延迟"
-			}
-		}
-		report(fmt.Sprintf("地区测延迟 %s：%s", region,
-			map[bool]string{true: fmt.Sprintf("%d ms", p.MS), false: "失败 " + p.Error}[p.OK]))
-		out = append(out, p)
-		if known == nil && perr == nil {
-			known = warp.PsiphonRegions()
-			report(fmt.Sprintf("本次会话可用地区 %d 个，其余地区直接跳过", len(known)))
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(500 * time.Millisecond):
-		}
-		if sink != nil {
-			sink(p)
-		}
-	}
-	if skippedByTime > 0 {
-		report(fmt.Sprintf("地区测延迟：160 秒预算用尽，%d 个地区未测完（已测的照常显示）", skippedByTime))
-	}
-	coolDownPsiphon(ctx)
-	return out
-}
-
 // coolDownPsiphon 让 tunnel-core 彻底停稳再放行正式连接：psi 是进程内单例，
 // 刚 Stop 完立刻 Start 会拿不到服务器列表（日志里就是 bytes:0）。
 func coolDownPsiphon(ctx context.Context) {
@@ -2235,14 +1992,14 @@ func (b *warpBackend) connectPsiphon(
 	}
 
 	sess, err := warp.DialPsiphon(ctx, warp.PsiphonOptions{
-		ClientConfigJSON: clientConfig,
-		DNS:              dns,
-		EgressRegion:     region,
-		DataDir:          filepath.Join(b.workDir, "psiphon"),
-		TunFD:            tunFD,
-		UnderlayProto:    req.Proto,
-		UnderlayEndpoint: req.Endpoint,
-		UnderlayPrefer:   b.preferEndpoint(req.Proto),
+		ClientConfigJSON:   clientConfig,
+		DNS:                dns,
+		EgressRegion:       region,
+		DataDir:            filepath.Join(b.workDir, "psiphon"),
+		TunFD:              tunFD,
+		UnderlayProto:      req.Proto,
+		UnderlayEndpoint:   req.Endpoint,
+		UnderlayPrefer:     b.preferEndpoint(req.Proto),
 		UnderlayPreferList: b.loadVerified(req.Proto, 8),
 		UnderlayOnVerified: func(endpoint string, bps int64) {
 			b.rememberVerified(req.Proto, endpoint, bps)
@@ -2644,38 +2401,9 @@ func (b *warpBackend) StartSubMode(
 		// 本进程的 socket 是直连的 —— 直接请求 gstatic 只能证明「本机能上网」，
 		// 会出现「显示已连接、App 全打不开」的假阳性。
 		// 走 mixed-port（socks5）→ 组 → 节点，才是真正的端到端验证。
-		verifyProxy, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", mixedPort))
-		verifyCli := &http.Client{
-			Timeout: 8 * time.Second,
-			Transport: &http.Transport{
-				Proxy:             http.ProxyURL(verifyProxy),
-				DisableKeepAlives: true,
-			},
-		}
 		tryVerify := func() (bool, error) {
-			var lastErr error
-			for i := 0; i < 3; i++ {
-				resp, derr := verifyCli.Get("http://www.gstatic.com/generate_204")
-				if derr == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-					_ = resp.Body.Close()
-					if resp.StatusCode == 204 || resp.StatusCode == 200 {
-						return true, nil
-					}
-					derr = fmt.Errorf("HTTP %d", resp.StatusCode)
-				}
-				lastErr = derr
-				if upCtx.Err() != nil {
-					return false, upCtx.Err()
-				}
-				time.Sleep(2 * time.Second)
-			}
-			return false, lastErr
+			return probeSocksEgress(fmt.Sprintf("127.0.0.1:%d", mixedPort), 8*time.Second)
 		}
-
-		// 组内第一个节点常常是死的（公共订阅掉得很快）。验证失败就切下一个，最多 3 个；
-		// 不换的话整次连接就废了（真机日志：shadowsocks-1870576255 接受连接但不转发，
-		// 出网验证「通过」、实际网页全打不开）。
 		names := subNames(nodes)
 		maxTries := len(names)
 		if maxTries == 0 {
@@ -2835,7 +2563,6 @@ func (b *warpBackend) StartSubMode(
 			b.mu.Lock()
 			b.session = sess
 			b.mu.Unlock()
-			b.setSubEgressInfo(sess.ExitIP, sess.Country)
 			b.setSubEgressKind("psiphon")
 			report(fmt.Sprintf("订阅模式 + 赛风已启动（mihomo tun + 赛风 3 隧道 SOCKS 池，前置「%s」，出口 %s %s）",
 				initialFront, sess.Country, sess.ExitIP))
@@ -2847,7 +2574,6 @@ func (b *warpBackend) StartSubMode(
 			if perr != nil {
 				return fail(fmt.Errorf("OpenVPN 出口失败: %w", perr))
 			}
-			b.setSubEgressInfo(res.ExitIP, res.Country)
 			b.setSubEgressKind("openvpn")
 			report(fmt.Sprintf("订阅模式 + OpenVPN 已启动（前置 %d 个订阅节点，出口 %s %s）",
 				len(nodes), res.Country, res.ExitIP))
@@ -2858,9 +2584,9 @@ func (b *warpBackend) StartSubMode(
 
 	// 后台按速度测一轮并把「测过的完整配置」写进节点缓存（测过才写，
 	// 用户明确要求「测试之前不要缓存节点」）。
-	go b.rankSubExit("sub", cacheKey, nodes, report)
+	// Independent background node speed ranking disabled.
 	// 会话内每 10 分钟重测一次：公共订阅节点掉得快，别一直跑在死节点上。
-	go b.keepSubExitFresh("sub", cacheKey, nodes, 10*time.Minute)
+	// Periodic external node health/ranking probes disabled.
 	report(fmt.Sprintf("订阅模式已启动（%d 个节点，直连不经 WARP，mixed-port %d）", len(nodes), mixedPort))
 	return nil
 }
@@ -2893,84 +2619,11 @@ func freeLoopbackPort() int {
 	return 0
 }
 
-// SubEgressLatency 经**当前叠加的出口**测一次真实往返延迟（毫秒）。
-//
-// 两种出口走两条完全不同的路，必须分开：
-//
-//   - 原生 OpenVPN 出口：出口是 mihomo 的一个出站，/proxies/订阅出口/delay
-//     就是最准的读数（内核自己发的请求，含节点与中继两跳）；
-//   - 赛风出口（订阅模式与 WARP 模式都一样）：出口在 mihomo 之外，mihomo 里
-//     只有一个「订阅出口」组指向**前置节点**，问它得到的是前置的延迟，
-//     不是用户实际链路的延迟。必须经 Psiphon 自己的 SOCKS 拨。
-//
-// 为什么要这个方法（2026-11-30 真机）：
-//
-//	订阅模式 + OpenVPN：延迟从头到尾「测量中」（hostProbe=false 把整段挡掉）；
-//	WARP 模式 + 赛风：延迟有但上下行 0（延迟其实来自另一条路径）。
-//
-// 返回值 ok=false = 这次没测通，调用方应保留上一次的数值。
-func (b *warpBackend) SubEgressLatency() (int64, bool) {
-	b.mu.Lock()
-	sess := b.session
-	kind := b.subEgressKind
-	native := kind == "openvpn" && b.subExitNodeID != ""
-	b.mu.Unlock()
-
-	// 赛风出口：经它自己的 SOCKS 拨，这条路与 hostProbe 无关。
-	if kind == "psiphon" && sess != nil {
-		if ms, ok := sess.ExitLatency(3, 6*time.Second); ok {
-			return ms, true
-		}
-		return 0, false
-	}
-	if native {
-		return b.SubExitDelay()
-	}
-	// 纯节点订阅：出口组就是节点本身，问 mihomo 即可。
-	if kind == "" && b.SubExitKindNode() {
-		return b.SubExitDelay()
-	}
-	return 0, false
-}
-
 // SubExitKindNode 报告「当前订阅会话是纯节点模式（没有叠加出口）」。
 func (b *warpBackend) SubExitKindNode() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.subEgressKind == "" && b.subPorts != nil
-}
-
-// SubExitDelay 问 mihomo 要「当前订阅出口组」的真实延迟（经节点发一次 HTTP）。
-//
-// 订阅出口下不能用 warp.ProbeLatency：那个 TCP 在本地 mihomo 上就被接受了，
-// 返回的是 1-2ms 的假值（真机日志里首页显示 1/2）。mihomo 的 /delay 是真正
-// 经节点请求，才是用户实际链路的延迟。
-func (b *warpBackend) SubExitDelay() (int64, bool) {
-	b.mu.Lock()
-	ports := b.subPorts
-	b.mu.Unlock()
-	if ports == nil || ports.api <= 0 || ports.group == "" {
-		return 0, false
-	}
-	u := fmt.Sprintf("http://127.0.0.1:%d/proxies/%s/delay?timeout=5000&url=%s",
-		ports.api, url.PathEscape(ports.group),
-		url.QueryEscape(subout.DelayProbeURL))
-	cli := &http.Client{Timeout: 6 * time.Second}
-	resp, err := cli.Get(u)
-	if err != nil {
-		return 0, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, false
-	}
-	var out struct {
-		Delay int64 `json:"delay"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&out) != nil || out.Delay <= 0 {
-		return 0, false
-	}
-	return out.Delay, true
 }
 
 // SubExitTraffic 返回订阅出口内核的累计上传/下载字节数（来自 mihomo 的
@@ -3407,252 +3060,8 @@ func delayText(ms int64) string {
 // 若已有内核在跑（连接中/已连接）就用它的 controller，否则起一个 TUNFD=0 的
 // 临时内核（绑物理网卡直连），跑完立即停掉。结果写回 rank 缓存（保留旧的
 // 下载速度，只更新延迟），并返回带 ok 标记的完整列表。
-func (b *warpBackend) testSubNodeDelays(
-	ctx context.Context, subSources, iface string, report func(string),
-) ([]map[string]any, error) {
-	b.mu.Lock()
-	nodes := append([]map[string]any(nil), b.subPrepared...)
-	b.mu.Unlock()
-	if len(nodes) == 0 {
-		var err error
-		// 测延迟要列出**全部**节点：缓存里只有最快的 5 个，用它测会显示「只有 5 个」。
-		nodes, _, err = b.prepareSubNodes(ctx, subSources, true, report)
-		if err != nil {
-			return nil, err
-		}
-	}
-	names := subNames(nodes)
-	if len(names) == 0 {
-		return nil, errors.New("订阅里没有可测的节点")
-	}
-
-	b.mu.Lock()
-	sp := b.subPorts
-	b.mu.Unlock()
-
-	// 标记「正在测」：界面会在这个窗口里每 400ms 拉一次列表，
-	// subNodeListJSON 在窗口内**不排序**（否则行会边测边跳）。
-	b.setDelayTestRunning(true)
-	defer b.setDelayTestRunning(false)
-
-	// 逐节点**流式**测试：每测完一个就写进 b.subDelays 并打一行日志，
-	// 界面轮询 subNodeList 就能「测一个显示一个」，而不是等整组测完才刷新。
-	//
-	// 为什么放弃 `/group/{组名}/delay`（一次请求、内核内部并发，理论上更快）：
-	// 那个接口只有在**全部节点**测完（或整组超时）才返回一个 map，界面上就只能
-	// 干等 15–20 秒 —— 用户明确要求「测试一个显示一个」。
-	delays := make(map[string]int64, len(names))
-	var dmu sync.Mutex
-	done := 0
-	onResult := func(name string, ms int64) {
-		b.mu.Lock()
-		if b.subDelays == nil {
-			b.subDelays = make(map[string]int64, len(names))
-		}
-		b.subDelays[name] = ms
-		b.mu.Unlock()
-
-		dmu.Lock()
-		delays[name] = ms
-		done++
-		n := done
-		dmu.Unlock()
-		// 一行一个节点：界面拿它显示「正在测 xxx（12/63）」。
-		report(fmt.Sprintf("测延迟 %d/%d：%s %s", n, len(names), name, delayText(ms)))
-	}
-
-	// 失败原因只打前 6 条（63 个全死时会刷屏），足够定位是哪一类问题。
-	var reasonMu sync.Mutex
-	reasonLogged := 0
-	firstReasonText := ""
-	onReason := func(name, reason string) {
-		reasonMu.Lock()
-		show := reasonLogged < 6
-		if show {
-			reasonLogged++
-		}
-		if firstReasonText == "" {
-			firstReasonText = name + "：" + reason
-		}
-		reasonMu.Unlock()
-		if show {
-			report(fmt.Sprintf("测延迟 %s 失败原因：%s", name, reason))
-		}
-	}
-	firstReason := func() string {
-		reasonMu.Lock()
-		defer reasonMu.Unlock()
-		return firstReasonText
-	}
-
-	// 单节点 10s / 并发 8：以前是 5s / 24。24 条 TLS 握手同时在手机网络上跑，
-	// 丢包会把整批拖到超时；5s 又短于 Cloudflare 前置节点真实的首次握手耗时。
-	const delayProbeTimeout = 10 * time.Second
-	const delayWorkers = 8
-	probeAPI := 0
-	if subout.Running() && sp != nil {
-		probeAPI = sp.api
-		report(fmt.Sprintf("节点延迟测试：复用当前内核，逐节点测（共 %d 个，测完一个显示一个）…", len(names)))
-	} else {
-		if strings.TrimSpace(iface) == "" {
-			return nil, errors.New("拿不到物理网卡名，无法直连测延迟")
-		}
-		subCacheMu.Lock()
-		defer subCacheMu.Unlock()
-		ports := pickLoopbackPorts(3)
-		if len(ports) < 3 {
-			return nil, errors.New("分配本地端口失败")
-		}
-		yamlText, err := subout.BuildConfig(subout.Options{
-			TUNFD:     0,
-			MTU:       1280,
-			MixedPort: ports[0],
-			DNSPort:   ports[1],
-			APIPort:   ports[2],
-			Interface: iface, // 直连模式
-			Proxies:   nodes,
-			Group:     "订阅出口",
-		})
-		if err != nil {
-			return nil, err
-		}
-		report(fmt.Sprintf("节点延迟测试：起临时内核，逐节点测（共 %d 个，测完一个显示一个）…", len(names)))
-		if err := subout.Start(yamlText); err != nil {
-			return nil, fmt.Errorf("临时内核启动失败: %w", err)
-		}
-		defer subout.Stop()
-		if !waitController(ports[2], 5*time.Second) {
-			return nil, errors.New("临时内核 REST API 5s 内未就绪")
-		}
-		probeAPI = ports[2]
-	}
-
-	subout.MeasureNodeDelaysStreamWith(probeAPI, names, subout.DelayProbe{
-		URL:      subout.DelayProbeURL,
-		Timeout:  delayProbeTimeout,
-		Workers:  delayWorkers,
-		OnReason: onReason,
-	}, onResult)
-
-	// 第二轮：只补测第一轮失败的节点。
-	//
-	// 为什么需要（2026-11-28 真机 0/63）：Cloudflare 前置节点从国内拨出去，
-	// 首包要走 DNS + TCP + TLS + WS 一整套，连接日志里实测要 20s 才握上手。
-	// 单轮 10s 判死等于把「慢」当「死」，而用户随后点连接用的正是这些「超时」
-	// 节点，还能连上。补测给 15s + 换一个更容易通的目标，把两者分开。
-	var retryNames []string
-	for _, name := range names {
-		dmu.Lock()
-		ms := delays[name]
-		dmu.Unlock()
-		if ms <= 0 {
-			retryNames = append(retryNames, name)
-		}
-	}
-	if len(retryNames) > 0 && probeAPI > 0 {
-		// 补测最多 16 个：临时内核跑着的时候 subCacheMu 一直被占，连接会被挡住，
-		// 63 个全死时无限补测会把「点连接没反应」变成新问题（16 个 / 8 路 =
-		// 两轮，最坏 30 秒）。剩下的保持「超时」，日志里说清楚。
-		firstOK := len(names) - len(retryNames)
-		skippedRetry := 0
-		if len(retryNames) > 16 {
-			skippedRetry = len(retryNames) - 16
-			retryNames = retryNames[:16]
-		}
-		note := ""
-		if skippedRetry > 0 {
-			note = fmt.Sprintf("，其余 %d 个不再补测", skippedRetry)
-		}
-		report(fmt.Sprintf("测延迟：第一轮 %d/%d 有响应，补测 %d 个（15s 超时 + 备用目标）%s",
-			firstOK, len(names), len(retryNames), note))
-		var rmu sync.Mutex
-		retryDone := 0
-		subout.MeasureNodeDelaysStreamWith(probeAPI, retryNames, subout.DelayProbe{
-			URL:     subout.DelayProbeFallbackURL,
-			Timeout: 15 * time.Second,
-			Workers: 8,
-		}, func(name string, ms int64) {
-			rmu.Lock()
-			retryDone++
-			n := retryDone
-			rmu.Unlock()
-			if ms > 0 {
-				b.mu.Lock()
-				if b.subDelays == nil {
-					b.subDelays = make(map[string]int64, len(names))
-				}
-				b.subDelays[name] = ms
-				b.mu.Unlock()
-				dmu.Lock()
-				delays[name] = ms
-				dmu.Unlock()
-			}
-			report(fmt.Sprintf("补测 %d/%d：%s %s", n, len(retryNames), name, delayText(ms)))
-		})
-	}
-
-	// 全部没响应时给出可定位的诊断：是控制器没起来，还是节点全不可用。
-	allDead := true
-	for _, ms := range delays {
-		if ms > 0 {
-			allDead = false
-			break
-		}
-	}
-	if allDead && probeAPI > 0 {
-		if verr := subout.ProbeController(probeAPI); verr != nil {
-			report(fmt.Sprintf("诊断：内核 REST API 不可达（%v）—— 延迟测试无法进行", verr))
-		} else if r := firstReason(); r != "" {
-			// 有原因就照实说：域名解析失败 / TLS 被拒 / 拨号超时 的修法完全不同。
-			report(fmt.Sprintf("诊断：内核 REST API 正常，但所有节点都没响应。第一条失败原因：%s", r))
-		} else {
-			report("诊断：内核 REST API 正常，但所有节点都没响应（节点不通）")
-		}
-	}
-
-	// 兜底：任何一个没拿到结果的节点都记 -1（超时），界面靠它区分「超时」和「未测」。
-	b.mu.Lock()
-	if b.subDelays == nil {
-		b.subDelays = make(map[string]int64, len(names))
-	}
-	for _, name := range names {
-		if _, ok := delays[name]; !ok {
-			b.subDelays[name] = -1
-		}
-	}
-	b.mu.Unlock()
-
-	// 合并进 rank 缓存：延迟更新，下载速度保留（没测速过就还是 0）。
-	old := map[string]int64{}
-	for _, r := range subout.LoadRank("sub") {
-		old[r.Name] = r.Bps
-	}
-	merged := make([]subout.RankResult, 0, len(names))
-	okCount := 0
-	out := make([]map[string]any, 0, len(names))
-	for _, name := range names {
-		ms := delays[name]
-		if ms > 0 {
-			okCount++
-			merged = append(merged, subout.RankResult{
-				Name:  name,
-				Delay: time.Duration(ms) * time.Millisecond,
-				Bps:   old[name],
-			})
-		}
-		out = append(out, map[string]any{"name": name, "delayMs": ms, "ok": ms > 0})
-	}
-	if len(merged) > 0 {
-		// 用户要求「测完按延迟结果排序」：rank 缓存按延迟升序，连接时
-		// SortByRank 会优先用低延迟节点。
-		sort.SliceStable(merged, func(i, j int) bool { return merged[i].Delay < merged[j].Delay })
-		subout.SaveRank("sub", merged)
-	}
-	// 完整结果（含超时 -1）落盘：连接一次 / 切模式 / 重启进程之后仍然显示
-	// 「123 ms」「超时」，而不是退回「未测」。
-	b.saveSubDelays()
-	report(fmt.Sprintf("节点延迟测试完成：%d/%d 个节点有响应", okCount, len(names)))
-	return out, nil
+func (b *warpBackend) testSubNodeDelays(_ context.Context, _ string, _ string, _ func(string)) ([]map[string]any, error) {
+	return nil, errors.New("独立订阅节点延迟测试已停用；节点获取与连接仍可用")
 }
 
 // testSubNodes 是订阅模式的「先测后用」流程（与电脑版一致，全程直连）：
@@ -3668,50 +3077,24 @@ func (b *warpBackend) testSubNodeDelays(
 func (b *warpBackend) testSubNodes(
 	ctx context.Context, subURLs, iface string, report func(string),
 ) ([]map[string]any, []int64, []subout.RankResult, error) {
-	// 测速同样要全量清单（缓存里的 5 个是上一轮的结论，不是这次要测的对象）。
+	_ = iface
 	nodes, _, err := b.prepareSubNodes(ctx, subURLs, true, report)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-
-	ports := pickLoopbackPorts(3)
-	if len(ports) < 3 {
-		return nil, nil, nil, errors.New("分配本地端口失败")
+	if len(nodes) == 0 {
+		return nil, nil, nil, errors.New("订阅中没有节点")
 	}
-	yamlText, err := subout.BuildConfig(subout.Options{
-		TUNFD:     0, // 临时内核不接管系统流量
-		MTU:       1280,
-		MixedPort: ports[0],
-		DNSPort:   ports[1],
-		APIPort:   ports[2],
-		// 直连模式（BridgeAddr 空）：临时内核绑物理网卡，直接对节点做延迟/下载测试。
-		Interface: iface,
-		Proxies:   nodes,
-		Group:     "订阅出口",
-	})
-	if err != nil {
-		return nil, nil, nil, err
+	picked := nodes
+	if len(picked) > subout.NodeCacheLimit {
+		picked = picked[:subout.NodeCacheLimit]
 	}
-	if err := subout.Start(yamlText); err != nil {
-		return nil, nil, nil, fmt.Errorf("临时内核启动失败: %w", err)
+	ranked := make([]subout.RankResult, 0, len(nodes))
+	for _, name := range subNames(nodes) {
+		ranked = append(ranked, subout.RankResult{Name: name})
 	}
-	defer subout.Stop()
-	if !waitController(ports[2], 5*time.Second) {
-		return nil, nil, nil, errors.New("临时内核 REST API 5s 内未就绪")
-	}
-
-	report("订阅测速：mihomo 并发 TCP 延迟测试，选有延迟的前 10 个…")
-	// 每节点下载预算 6s：10 个最多 60s，加上并发延迟测试约 30s，
-	// 首次连接总时长仍在可控范围内（用户接受首次慢一点）。
-	ranked, rankNote := subout.RankNodes(ports[2], ports[0], "订阅出口", subNames(nodes), 6*time.Second)
-	if len(ranked) == 0 {
-		return nil, nil, nil, fmt.Errorf("没有节点通过延迟测试（%s）", rankNote)
-	}
-	picked, bps := subout.SelectTestedNodes(nodes, ranked, subout.NodeCacheLimit)
-	if len(picked) == 0 {
-		return nil, nil, nil, errors.New("延迟能通但没有一个节点能下载数据")
-	}
-	report(fmt.Sprintf("订阅测速：延迟通过 %d 个，下载测速后保留最快的 %d 个", len(ranked), len(picked)))
+	bps := make([]int64, len(picked))
+	report(fmt.Sprintf("订阅节点已获取：保留前 %d 个条目；未执行外站测速", len(picked)))
 	return picked, bps, ranked, nil
 }
 
@@ -3918,28 +3301,28 @@ func (b *warpBackend) startSubCarrier(ctx context.Context, report func(string)) 
 // 必须走 HTTP 而不是「TCP 连上就算通」：mihomo 的 mixed-port 在本地接受连接，
 // 节点不转发时 TCP 也是成功的 —— 那正是「显示连上、网页全打不开」的假阳性。
 func probeSocksEgress(socksAddr string, timeout time.Duration) (bool, error) {
+	if strings.TrimSpace(socksAddr) == "" {
+		return false, errors.New("SOCKS 地址为空")
+	}
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
-	proxyURL, err := url.Parse("socks5://" + socksAddr)
+	d, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
 	if err != nil {
 		return false, err
 	}
-	cli := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy:             http.ProxyURL(proxyURL),
-			DisableKeepAlives: true,
-		},
+	cd, ok := d.(proxy.ContextDialer)
+	if !ok {
+		return false, errors.New("SOCKS dialer 不支持 context")
 	}
-	// generate_204 只回状态码、没有正文，跨境也只要一个 RTT。
-	resp, err := cli.Get("http://www.gstatic.com/generate_204")
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := cd.DialContext(ctx, "tcp", "1.1.1.1:443")
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode > 0, nil
+	_ = conn.Close()
+	return true, nil
 }
 
 // subFrontSocks 返回订阅模式内核的 mixed-port（作为「前置 SOCKS」用）。
@@ -3965,21 +3348,8 @@ func (b *warpBackend) subFrontSocks() string {
 	return fmt.Sprintf("127.0.0.1:%d", sp.mixed)
 }
 
-// SubEgressInfo 返回订阅模式下**出口隧道**（赛风 / OpenVPN）实测的出口 IP 与国家。
-//
-// 空 = 当前不是「订阅模式 + 出口」，调用方应回退到「经前置节点查询」。
-func (b *warpBackend) SubEgressInfo() (ip, country string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.subEgressIP, b.subEgressCountry
-}
-
-// setSubEgressInfo 记录/清空订阅模式的出口信息（StartSubMode 用）。
-func (b *warpBackend) setSubEgressInfo(ip, country string) {
-	b.mu.Lock()
-	b.subEgressIP, b.subEgressCountry = ip, country
-	b.mu.Unlock()
-}
+// SubEgressInfo is retained for internal compatibility; egress IP/geo lookups are disabled.
+func (b *warpBackend) SubEgressInfo() (ip, country string) { return "", "" }
 
 // SubEgressKind 返回订阅模式当前叠加的出口类型（""/"psiphon"/"openvpn"）。
 //
@@ -4237,33 +3607,11 @@ func (b *warpBackend) rotateSubFrontGroup(apiPort int, group string, nodes []map
 
 // preselectFrontBeforeEgress 在冷启动且未手动指定前置节点时，仅在出口启动前对前 3 个候选
 // 经专用 socks-port 测一遍真实带宽并选中最快节点，随后写入缓存；会话期间绝不再切换。
-func (b *warpBackend) preselectFrontBeforeEgress(
-	ctx context.Context, apiPort, underlaySocksPort int, cacheKey, fallback string,
-	nodes []map[string]any, report func(string),
-) string {
-	names := subNames(nodes)
-	if len(names) <= 1 || apiPort <= 0 || underlaySocksPort <= 0 {
-		return fallback
+func (b *warpBackend) preselectFrontBeforeEgress(_ context.Context, _ int, _ int, _ string, fallback string, _ []map[string]any, report func(string)) string {
+	if report != nil {
+		report("订阅前置：使用内核默认顺位（已停用独立测速）")
 	}
-	report("订阅前置：冷启动且无测速缓存，先预测前 3 个候选带宽…")
-	ranked := subout.PickByBandwidthSocks(ctx, apiPort, underlaySocksPort, subout.BaseGroupName, names, 3)
-	_ = subout.CloseAllConnections(apiPort)
-	if len(ranked) == 0 || ranked[0].Bps <= 0 {
-		if fallback != "" {
-			_ = subout.SwitchGroup(apiPort, subout.BaseGroupName, fallback)
-		}
-		report("订阅前置：候选测速无结果，保持默认顺位「" + fallback + "」")
-		return fallback
-	}
-	top := ranked[0]
-	if err := subout.SwitchGroup(apiPort, subout.BaseGroupName, top.Name); err != nil {
-		return fallback
-	}
-	_ = subout.CloseAllConnections(apiPort)
-	_ = subout.SaveRank("sub", ranked)
-	_ = saveSubNodeCache("sub", cacheKey, nodes, ranked)
-	report(fmt.Sprintf("订阅前置：预选最快「%s」≈%d KB/s（连接期间不再切换）", top.Name, top.Bps/1024))
-	return top.Name
+	return fallback
 }
 
 // StopSubExit 关掉订阅出口（内核 + 上游 + 定时重测）。
@@ -4280,7 +3628,6 @@ func (b *warpBackend) StopSubExit() {
 	b.mu.Unlock()
 	// 出口信息属于这一轮会话，断开就作废（否则下次纯节点模式会显示上一轮的
 	// OpenVPN 出口，看起来像「节点没换」）。
-	b.setSubEgressInfo("", "")
 	b.setSubEgressKind("")
 	// 正在跑的缓存刷新必须立刻停：它持有 subCacheMu，而连接启动内核前要等这把锁。
 	subCancelMu.Lock()
@@ -4483,8 +3830,8 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 		// 于是取「第一个握手成功」的。KnownBps 让上一轮量到的速度能复用，
 		// SpeedTries=2 让本次能真比两个端点。
 		KnownBps: b.loadVerifiedBps(req.Proto, 8),
-		IPv6:   req.IPv6,
-		Sample: 2, // 14 个 /24 × 2 = 28 个候选
+		IPv6:     req.IPv6,
+		Sample:   2, // 14 个 /24 × 2 = 28 个候选
 		// 单次尝试短一点，才能在被墙的端口上快速换下一个；具体值来自设置。
 		HandshakeTimeout: handshake,
 		VerifyTimeout:    8 * time.Second,

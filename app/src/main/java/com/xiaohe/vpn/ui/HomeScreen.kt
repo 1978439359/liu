@@ -121,12 +121,6 @@ fun HomeScreen(
     val ctx = LocalContext.current
     val lang = settings.lang
 
-    LaunchedEffect(state.isConnected) {
-        if (!state.isConnected) {
-            withContext(Dispatchers.IO) { EngineBridge.refreshLocalIp(ctx) }
-        }
-    }
-
     LaunchedEffect(state.isConnected, state.isBusy) {
         if (state.isConnected || state.isBusy) {
             while (true) {
@@ -708,51 +702,13 @@ private fun SpeedCell(
 
 @Composable
 private fun IpPill(state: VpnState, lang: String, onRetry: () -> Unit) {
-    val unresolved = state.isConnected && state.exitInfoState in setOf("pending", "failed")
-    val cc = if (unresolved) "" else state.displayCountry.uppercase()
-    val ip = state.displayIp
-    val failed = state.isConnected && state.exitInfoState == "failed"
-    val label = when {
-        state.isConnected && state.exitInfoState == "pending" -> tr(lang, "获取中…", "Loading…")
-        failed -> tr(lang, "获取失败 · 重试", "Failed · Retry")
-        ip.isBlank() -> tr(lang, "获取中…", "Loading…")
-        else -> ip
-    }
-    val locale = if (AppLang.isEnglish(lang)) Locale.ENGLISH else Locale.SIMPLIFIED_CHINESE
-
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Pill),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = if (failed) Modifier.clip(RoundedCornerShape(AppRadius.Pill)).bouncyClickable(onClick = onRetry) else Modifier,
-    ) {
-        Row(
+    Surface(shape = RoundedCornerShape(AppRadius.Pill), color = MaterialTheme.colorScheme.surfaceVariant) {
+        Text(
+            if (state.isConnected) tr(lang, "隧道已连接", "Tunnel connected") else tr(lang, "尚未连接", "Not connected"),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                if (state.isConnected) tr(lang, "出口", "Exit") else tr(lang, "本机", "Local"),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(if (cc.isBlank()) "🏳" else flagEmoji(cc), fontSize = 16.sp)
-            Spacer(Modifier.width(6.dp))
-            Text(
-                label,
-                style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-            if (cc.isNotBlank()) {
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    "${countryDisplayName(cc, locale)} $cc",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
-            }
-        }
+        )
     }
 }
 
@@ -766,9 +722,9 @@ private fun ConnectionCard(
     GroupedCard {
         if (settings.isSubscription) {
             val currentNode = if (settings.subNodeAuto) {
-                tr(lang, "自动（最快）", "Auto (Fastest)")
+                tr(lang, "自动", "Automatic")
             } else {
-                settings.subSelectedNode.ifBlank { tr(lang, "自动（最快）", "Auto (Fastest)") }
+                settings.subSelectedNode.ifBlank { tr(lang, "自动", "Automatic") }
             }
             NavSettingRow(
                 title = tr(lang, "节点", "Node"),

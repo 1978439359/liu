@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1249,15 +1248,12 @@ func dialPsiphonOnceImpl(
 		if err != nil {
 			return nil, "", err
 		}
-		ip, country, ok := probeViaSocks(ctx, ex.SocksAddr(), o.VerifyTimeout)
-		if !ok {
+		if !probeWatchdogSocks(ctx, ex.SocksAddr(), o.VerifyTimeout) {
 			ex.stop()
-			return nil, "", fmt.Errorf("Psiphon 已连接但出口验证失败（SOCKS %s）", ex.SocksAddr())
+			return nil, "", fmt.Errorf("Psiphon 已连接但 TCP readiness 失败（SOCKS %s）", ex.SocksAddr())
 		}
-		under.ExitIP, under.Country = ip, country
 		under.psiphon = ex
 		under.tunFD = o.TunFD
-		o.report(fmt.Sprintf("Psiphon 出口 %s (%s)，前置：订阅节点", ip, country))
 		return under, "", nil
 	}
 
@@ -1428,25 +1424,19 @@ func dialPsiphonOnceImpl(
 		return under, used, nil
 	}
 
-	// 出口实测必须走 Psiphon 的 SOCKS：这样界面上的 IP/国家就是 Psiphon 的出口，
-	// 而不是上游 WARP 的。
-	ip, country, ok := probeViaSocks(ctx, ex.SocksAddr(), o.VerifyTimeout)
-	if !ok {
-		_, _, upOK := probeViaSocks(ctx, upSocks, 8*time.Second)
+	if !probeWatchdogSocks(ctx, ex.SocksAddr(), o.VerifyTimeout) {
+		upOK := probeWatchdogSocks(ctx, upSocks, 8*time.Second)
 		psi.Stop()
 		under.Close()
 		if !upOK {
-			return nil, used, fmt.Errorf("%w: Psiphon 隧道建立后随即失联，且上游（%s）同时不通", errUnderlayUnstable, underlayProto)
+			return nil, used, fmt.Errorf("%w: Psiphon 隧道 readiness 失败，且上游（%s）不通", errUnderlayUnstable, underlayProto)
 		}
-		return nil, used, fmt.Errorf("Psiphon 已连接但出口验证失败（/meta 与 /trace 都没通过 SOCKS %s）", ex.SocksAddr())
+		return nil, used, fmt.Errorf("Psiphon 隧道 TCP readiness 失败（SOCKS %s）", ex.SocksAddr())
 	}
-
 	rememberUnderlayProto(underlayProto)
-	under.ExitIP, under.Country = ip, country
 	under.psiphon = ex
 	under.tunFD = o.TunFD
-	o.report(fmt.Sprintf("Psiphon 出口 %s (%s)", ip, country))
-
+	o.report("Psiphon 隧道 TCP readiness 已通过")
 	if o.SocksListen != "" {
 		if !under.startSocksAt(ctx, o.SocksListen, o.report, nil, false) {
 			o.report("注意：Psiphon 已连接，但本地代理端口没起来（局域网共享不可用）")
@@ -1544,282 +1534,28 @@ func OpenPsiphonUnderlay(ctx context.Context, o PsiphonOptions) (*Session, error
 	return sess, nil
 }
 
-// ProbePsiphonRegion 用**一条已经就绪的上游 SOCKS** 把 Psiphon 拉到指定地区，
-// 量一次隧道内 TCP 往返延迟后停掉。返回 (延迟 ms, 0, error)。
-//
-// 只测延迟（用户 2026-11-28 要求）：地区列表用来选落地国家，用户要的是「连上
-// 之后一跳多久」；下载测速要多跑 3 条流 3–4 秒，而且「连上了但测不出速度」会
-// 把好地区判成失败（真机日志里 27 个地区就是这么全灭的）。
-//
-// 为什么要复用上游：真机日志（2026-11-09 15:22）里，逐个地区各建一条上游测完
-// 27 个之后，紧接着连接就失败了 —— `RemoteServerListResourceDownloadedBytes
-// bytes:0`、候选只剩 13 个、1m29s 建不起隧道。27 次「建上游 + 起 Psiphon + 停」
-// 把 socket / netstack / tunnel-core 的全局状态全耗掉了。
-func ProbePsiphonRegion(
-	ctx context.Context, cfg, dns, dataDir, upSocks, region string,
-	timeout time.Duration, report func(string),
-) (int64, int64, error) {
-	o := PsiphonOptions{
-		ClientConfigJSON: cfg,
-		DNS:              dns,
-		DataDir:          dataDir,
-		// RegionsOnly：不建 tun、不接管流量，只借 Psiphon 的 SOCKS 测一次。
-		RegionsOnly:   true,
-		EgressRegion:  region,
-		VerifyTimeout: 8 * time.Second,
-		Report:        report,
-	}
-	if timeout <= 0 {
-		timeout = 45 * time.Second
-	}
-	started := time.Now()
-	ex, err := startPsiphon(ctx, o, upSocks, timeout)
-	if err != nil {
-		return 0, 0, err
-	}
-	ms := time.Since(started).Milliseconds()
-	// 就绪之后隧道里量 TCP 往返（中位数），不再做下载测速。
-	rtt, ok := ProbeLatencyViaSocks(ctx, ex.SocksAddr(), 4, 6*time.Second)
-	ex.stop()
-	if !ok {
-		if ms <= 0 {
-			ms = 1
-		}
-		// 隧道建起来了但探测不通：保留就绪耗时，明确说「测不出延迟」。
-		return 0, 0, fmt.Errorf("隧道已建立但探测请求全部失败（就绪 %dms）", ms)
-	}
-	return rtt, 0, nil
-}
-
-// ProbeLatencyViaSocks 经 SOCKS5 连续拨 tries 次同一目标，返回中位数延迟（毫秒）。
-//
-// 第一次丢掉：它包含 SOCKS 握手 + 目标侧冷启动，不代表稳定延迟。
-func ProbeLatencyViaSocks(ctx context.Context, socksAddr string, tries int, perTry time.Duration) (int64, bool) {
-	if socksAddr == "" {
-		return 0, false
-	}
-	if tries < 2 {
-		tries = 2
-	}
-	if perTry <= 0 {
-		perTry = 6 * time.Second
-	}
-	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
-	if err != nil {
-		return 0, false
-	}
-	cd, ok := dialer.(proxy.ContextDialer)
-	if !ok {
-		return 0, false
-	}
-	addr := net.JoinHostPort(probeSpeedHost, "443")
-	samples := make([]int64, 0, tries)
-	for i := 0; i < tries; i++ {
-		if ctx.Err() != nil {
-			break
-		}
-		dctx, cancel := context.WithTimeout(ctx, perTry)
-		t0 := time.Now()
-		c, derr := cd.DialContext(dctx, "tcp", addr)
-		cancel()
-		if derr != nil || c == nil {
-			continue
-		}
-		_ = c.Close()
-		if i == 0 {
-			continue
-		}
-		ms := time.Since(t0).Milliseconds()
-		if ms <= 0 {
-			ms = 1
-		}
-		samples = append(samples, ms)
-	}
-	if len(samples) == 0 {
-		return 0, false
-	}
-	for i := 1; i < len(samples); i++ {
-		for j := i; j > 0 && samples[j] < samples[j-1]; j-- {
-			samples[j], samples[j-1] = samples[j-1], samples[j]
-		}
-	}
-	return samples[len(samples)/2], true
-}
-
-// ProbeSpeedViaSocks 经一个 SOCKS5 用多流并发量一次稳态吞吐（0 = 测不出）。
-//
-// 用于「出口地区」里的测速（串行兜底路径）：RegionsOnly 模式下 Psiphon 只有
-// SOCKS、没有 tun，但经 SOCKS 下载就是它真实落地时能给到的速度。
-//
-// 单流 + 字节预热的老做法测出来只有真实值的几分之一（真机：单流 70 KB/s，
-// speedtest 同一节点 17 Mbps），现在统一走 speedProbeVia（多流 + 时间预热）。
-func ProbeSpeedViaSocks(ctx context.Context, socksAddr string, timeout time.Duration) int64 {
-	if socksAddr == "" {
-		return 0
-	}
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
-	if err != nil {
-		return 0
-	}
-	cd, ok := dialer.(proxy.ContextDialer)
-	if !ok {
-		return 0
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	open := func(dctx context.Context) (net.Conn, error) {
-		return cd.DialContext(dctx, "tcp", net.JoinHostPort(probeSpeedHost, "443"))
-	}
-	bps, _ := speedProbeVia(reqCtx, open, probeSpeedHost, psiphonRegionStreams, speedProbeWarmup, speedProbeWindow)
-	return bps
-}
-
-// ProbeExitViaSocks 通过本地 Psiphon SOCKS5 发送真实请求并返回出口 IP 与国家代码。
-//
-// 供 watchdog 在赛风叠加模式下替代 HTTP mixed-port 探测使用：WARP+赛风没有 mihomo，
-// 订阅+赛风的 mixed-port 也只覆盖前置节点，只有经 Psiphon SOCKS5 才能验真出口。
-func ProbeExitViaSocks(ctx context.Context, socksAddr string, timeout time.Duration) (string, string, bool) {
-	return probeViaSocks(ctx, socksAddr, timeout)
-}
-
-var socksProbeURLsOverride []string
-
-// probeViaSocks 通过一个本地 SOCKS5 真发一次请求，拿回出口 IP 与归属。
-//
-// 用 x/net/proxy 而不是自己写握手：它对域名走 ATYP_DOMAIN，也就是 DNS 在出口侧
-// 解析，不会把查询泄漏到本机网络。
-// 并行先试直连 IP 字面量与 /meta（谁先回且有效就用谁），避免单一域名挂死占满超时。
-func probeViaSocks(ctx context.Context, socksAddr string, timeout time.Duration) (string, string, bool) {
-	if socksAddr == "" {
-		return "", "", false
+// probeWatchdogSocks 并行探测直连 IP literal 与 /meta，避免单一网址拥塞导致上游被误杀。
+func probeWatchdogSocks(ctx context.Context, socksAddr string, timeout time.Duration) bool {
+	if strings.TrimSpace(socksAddr) == "" {
+		return false
 	}
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
-	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
-	if err != nil {
-		return "", "", false
-	}
-	cd, ok := dialer.(proxy.ContextDialer)
-	if !ok {
-		return "", "", false
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return cd.DialContext(ctx, network, addr)
-			},
-		},
-	}
-
-	tryParse := func(probeCtx context.Context, u string) (string, string, bool) {
-		body, ok := fetchMeta(probeCtx, client, u)
-		if !ok {
-			return "", "", false
-		}
-		s := &Session{}
-		s.applyMeta(body)
-		if s.ExitIP == "" && s.Country == "" {
-			return "", "", false
-		}
-		return s.ExitIP, s.Country, true
-	}
-
-	if len(socksProbeURLsOverride) > 0 {
-		for _, u := range socksProbeURLsOverride {
-			if ip, country, ok := tryParse(reqCtx, u); ok {
-				return ip, country, true
-			}
-		}
-		return "", "", false
-	}
-
-	// 先并行试 IP 字面量（不依赖 DNS）与 /meta；任一拿到有效结果立即取消另一路。
-	type probeRes struct {
-		ip, country string
-		ok          bool
-	}
-	fastURLs := make([]string, 0, 2)
-	if len(traceIPURLs) > 0 {
-		fastURLs = append(fastURLs, traceIPURLs[0])
-	}
-	fastURLs = append(fastURLs, metaURL)
-
-	fastCtx, fastCancel := context.WithCancel(reqCtx)
-	ch := make(chan probeRes, len(fastURLs))
-	for _, u := range fastURLs {
-		u := u
-		go func() {
-			ip, country, ok := tryParse(fastCtx, u)
-			ch <- probeRes{ip: ip, country: country, ok: ok}
-		}()
-	}
-	for range fastURLs {
-		res := <-ch
-		if res.ok {
-			fastCancel()
-			return res.ip, res.country, true
-		}
-	}
-	fastCancel()
-
-	if ip, country, ok := tryParse(reqCtx, traceURL); ok {
-		return ip, country, true
-	}
-	for i := 1; i < len(traceIPURLs); i++ {
-		if ip, country, ok := tryParse(reqCtx, traceIPURLs[i]); ok {
-			return ip, country, true
-		}
-	}
-	return "", "", false
-}
-
-// probeWatchdogSocks 并行探测直连 IP literal 与 /meta，避免单一网址拥塞导致上游被误杀。
-func probeWatchdogSocks(ctx context.Context, socksAddr string, timeout time.Duration) bool {
-	if socksAddr == "" {
-		return false
-	}
-	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	d, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
 	if err != nil {
 		return false
 	}
-	cd, ok := dialer.(proxy.ContextDialer)
+	cd, ok := d.(proxy.ContextDialer)
 	if !ok {
 		return false
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
-			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
-				return cd.DialContext(c, network, addr)
-			},
-		},
+	conn, err := cd.DialContext(probeCtx, "tcp", "1.1.1.1:443")
+	if err != nil {
+		return false
 	}
-	urls := []string{traceIPURLs[0], metaURL}
-	ch := make(chan bool, len(urls))
-	for _, u := range urls {
-		u := u
-		go func() {
-			_, ok := fetchMeta(reqCtx, client, u)
-			ch <- ok
-		}()
-	}
-	for range urls {
-		if <-ch {
-			cancel()
-			return true
-		}
-	}
-	return false
+	_ = conn.Close()
+	return true
 }

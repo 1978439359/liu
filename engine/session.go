@@ -177,38 +177,12 @@ func (s *session) setExitInfo(ip, country, org, kind, colo, state string) {
 	s.mu.Unlock()
 }
 
-// setExitMeta 只补出口的附加信息（运营商 / 线路类型 / 边缘节点），不动 IP 与
-// 属地：普通连接的 IP 以隧道自己的 /meta 探测为准，这里只是把「机房/商网」补上。
-func (s *session) setExitMeta(org, kind, colo string) {
-	s.mu.Lock()
-	if org != "" {
-		s.snap.ExitOrg = org
-	}
-	if kind != "" {
-		s.snap.ExitType = kind
-	}
-	if colo != "" {
-		s.snap.ExitColo = colo
-	}
-	if s.snap.ExitInfoState == "" || s.snap.ExitInfoState == "pending" {
-		s.snap.ExitInfoState = "ok"
-	}
-	s.mu.Unlock()
-}
-
 // clearExitInfo drops the previous session's exit details so they cannot be
 // displayed next to a new tunnel.
 func (s *session) clearExitInfo() {
 	s.mu.Lock()
 	s.snap.ExitOrg, s.snap.ExitType, s.snap.ExitColo = "", "", ""
 	s.snap.ExitInfoState = ""
-	s.mu.Unlock()
-}
-
-// setExitInfoState only flips the probe status (pending/ok/failed).
-func (s *session) setExitInfoState(state string) {
-	s.mu.Lock()
-	s.snap.ExitInfoState = state
 	s.mu.Unlock()
 }
 

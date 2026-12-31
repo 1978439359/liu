@@ -1,12 +1,9 @@
 package warp
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"math/rand"
 	"net"
-	"net/http"
 	"net/netip"
 	"time"
 
@@ -14,53 +11,6 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
-
-const (
-	metaHost = "speed.cloudflare.com"
-	metaURL  = "https://" + metaHost + "/meta"
-	// Without a Referer the endpoint answers 403.
-	metaReferer      = "https://" + metaHost
-	speedURL         = "https://" + metaHost + "/__down?bytes=104857600"
-	speedWarmupBytes = 1 << 20
-	speedSample      = 3 * time.Second
-	speedTimeout     = 20 * time.Second
-	speedDrain       = 250 * time.Millisecond
-	// GOGC for the speedtest phase only, see measureSpeed.
-	speedGCPercent = 20
-)
-
-func fetchMeta(ctx context.Context, client *http.Client, url string) (string, bool) {
-	body, err := fetchMetaErr(ctx, client, url)
-	if err != nil {
-		return "", false
-	}
-	return body, true
-}
-
-// fetchMetaErr 与 fetchMeta 相同，但把失败原因带出来。
-//
-// 出口验证那种「连上了但没数据」的场景里，光知道 false 没有诊断价值 ——
-// 是 DNS、是超时、还是 TLS 被中间人拦，日志里必须能看出区别。
-func fetchMetaErr(ctx context.Context, client *http.Client, url string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Referer", metaReferer)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if err != nil {
-		return "", err
-	}
-	return string(body), nil
-}
 
 const portProbeSample = 12
 

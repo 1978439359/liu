@@ -27,7 +27,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -740,46 +739,24 @@ func verifyOpenVPNInBand(
 	if err != nil || !addr.Is4() {
 		return "", "", false, "服务器没有下发可用的 IPv4 ifconfig 地址"
 	}
-	if timeout <= 0 || timeout > openvpnInBandVerify {
-		timeout = openvpnInBandVerify
-	}
 	dev, stack, err := newIPStack([]netip.Addr{addr}, tun.MTU)
 	if err != nil {
 		return "", "", false, "建验证网络栈失败：" + err.Error()
 	}
-	// detach：这条泵结束时只停自己，不关 client。
 	ex := &openvpnExit{client: client, file: &tunDeviceStream{dev: dev}, detach: true}
 	ex.startPump(context.Background())
-	// 无论成功失败都必须把临时泵收干净：它和正式泵共用 client 的读队列，
-	// 留一个活着的读者会把正式会话的包抢走一半（表现是「连上了、速度只有一半」）。
 	defer ex.stopTemp(dev)
-
-	vctx, cancel := context.WithTimeout(ctx, timeout)
+	if timeout <= 0 || timeout > openvpnInBandVerify {
+		timeout = openvpnInBandVerify
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	body, why, got := stack.fetchReason(vctx, timeout)
-	if body != "" {
-		ip, country = parseExitIPCountry(body)
-		if ip != "" {
-			return ip, country, true, ""
-		}
+	conn, err := stack.tnet.DialContext(probeCtx, "tcp", "1.1.1.1:443")
+	if err != nil {
+		return "", "", false, "隧道内 TCP readiness 失败：" + err.Error()
 	}
-	// 1.1.1.1/1.0.0.1 trace 可能返回 403/非 trace 内容或单流超时，但节点其实能正常走
-	// speed.cloudflare.com / www.cloudflare.com（测速已验证同一节点能跑通 HTTPS）。
-	// 这里走预解析宿主 Cloudflare IP + SNI 与通用出口 API 兜底，不靠节点 UDP:53 DNS。
-	if fip, fcc, fok := stack.fetchHTTPSFallback(vctx, lookupProbeSpeedIP()); fok {
-		return fip, fcc, true, ""
-	}
-	if !got {
-		if why == "" {
-			why = "隧道内请求失败"
-		}
-		return "", "", false, why
-	}
-	// TCP 已连通（或有非 trace 响应），再用 1 条小流验证节点确实在转发 HTTPS 载荷。
-	if smallBps := measureSmallTransferBps(vctx, stack); smallBps > 0 {
-		return "", "", true, "隧道内 HTTPS 已通（出口信息待异步补齐）"
-	}
-	return "", "", false, "验证端点无可用出口响应且测速载荷未返回数据"
+	_ = conn.Close()
+	return "", "", true, "隧道内 TCP readiness 已通过"
 }
 
 func measureSmallTransferBps(ctx context.Context, stack *ipStack) int64 {
@@ -2036,92 +2013,39 @@ func openVPNTunFromPush(p *ovpn.PushReply) OpenVPNTun {
 	return t
 }
 
-// exitProbeEndpoints 是出口验证用的端点，按尝试顺序排列。
-//
-// 两个都是 IP 字面量：系统 VPN 刚 establish 时隧道内的 DNS 是最不可靠的一环，
-// 而这里要回答的问题只是「节点有没有在转发 IP 包」。
-var exitProbeEndpoints = []string{
-	"https://1.1.1.1/cdn-cgi/trace",
-	"https://1.0.0.1/cdn-cgi/trace",
-	metaURL,
-	traceURL,
-}
-
-// exitProbeAttempt 是单次请求的上限。整轮验证的预算由 timeout 控制，
-// 这个值只防止一个卡住的端点把整轮预算吃光。
-const exitProbeAttempt = 4 * time.Second
-
-// exitProbeRetryGap 是两轮之间的间隔。
-//
-// 实测（真机 2026-10-22）：VpnService.establish() 返回后路由/接口还会飘 1–2 秒，
-// 期间同一个 URL 可能立刻失败、也可能超时；而 curl 在同一块 tun0 上晚几秒就 200。
-// 所以「一次失败就判节点死刑」会把大量本来能用的节点丢掉 —— 必须在预算内重试。
-const exitProbeRetryGap = 700 * time.Millisecond
-
-// probeExitViaTun 验证隧道是否真的在转发流量，并顺手取出口 IP。
-//
-// 判定标准是「拿到一份带 ip= 的 trace」，而不是「TCP 能握手」：VPN Gate 上存在
-// 握手成功、控制通道正常、但数据面被节点自己丢掉的情况，只有端到端请求能分清。
+// probeExitViaTun 只验证系统 VPN 的数据通道可达，不查询出口 IP 或地理信息。
 func probeExitViaTun(ctx context.Context, timeout time.Duration, report func(string)) (string, string, bool) {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
-	lastErr := "预算内一次都没发出去"
-	round := 0
-
+	lastErr := "隧道内 TCP readiness 未通过"
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			lastErr = ctx.Err().Error()
 			break
 		}
-		round++
-		for _, ep := range exitProbeEndpoints {
-			remain := time.Until(deadline)
-			if remain < 300*time.Millisecond {
-				break
-			}
-			attempt := remain
-			if attempt > exitProbeAttempt {
-				attempt = exitProbeAttempt
-			}
-			reqCtx, cancel := context.WithTimeout(ctx, attempt)
-			// 必须 DisableKeepAlives：不带 Transport 的 http.Client 会用
-			// http.DefaultTransport 的连接池，而池里可能有一条**建 tun 之前**
-			// 就已经连上的 1.1.1.1 连接 —— 复用它等于绕过隧道，验证立刻变成
-			// 假阳性（隧道死的也能「通过」）。每次新建连接，才等于「此刻走一遍
-			// 用户真实走的路」。
-			body, err := fetchMetaErr(reqCtx, &http.Client{
-				Timeout: attempt,
-				Transport: &http.Transport{
-					DisableKeepAlives:   true,
-					TLSHandshakeTimeout: attempt,
-				},
-			}, ep)
-			cancel()
-			if err != nil {
-				lastErr = shortErr(err)
-				continue
-			}
-			ip, country := parseExitIPCountry(body)
-			if ip == "" {
-				lastErr = "端点有响应但没有 ip 字段"
-				continue
-			}
-			if round > 1 && report != nil {
-				report(fmt.Sprintf("出口验证第 %d 轮通过（%s）", round, ip))
-			}
-			return ip, country, true
+		attempt := time.Until(deadline)
+		if attempt > 4*time.Second {
+			attempt = 4 * time.Second
 		}
+		probeCtx, cancel := context.WithTimeout(ctx, attempt)
+		conn, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", "1.1.1.1:443")
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			return "", "", true
+		}
+		lastErr = shortErr(err)
 		select {
 		case <-ctx.Done():
 			lastErr = ctx.Err().Error()
-		case <-time.After(exitProbeRetryGap):
+		case <-time.After(700 * time.Millisecond):
 		}
 	}
 
 	if report != nil {
-		report(fmt.Sprintf("出口验证未通过（%d 轮：%s）", round, lastErr))
+		report(fmt.Sprintf("隧道内 TCP readiness 未通过：%s", lastErr))
 	}
 	return "", "", false
 }

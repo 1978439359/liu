@@ -398,34 +398,9 @@ func (b *warpBackend) markNativeEgressReady(nodeID string) {
 	b.mu.Lock()
 	b.subEgressKind = "openvpn"
 	b.subExitNodeID = nodeID
-	// **必须同时清掉上一次会话的出口信息**：这回的出口换了一个中继，
-	// 上一轮的 IP / 属地已经无效。不清的话，界面上会先显示一个「上一轮的
-	// 国家」好几秒，直到异步查询回来 —— 看起来像「连了日本却显示韩国」。
-	// 每次换中继也会再走一遍这里，所以它同时是「换完清空」的那个点。
-	b.subEgressIP = ""
-	b.subEgressCountry = ""
-	ports := b.subPorts
 	b.mu.Unlock()
 	b.clearOpenVPNFailure(nodeID)
-	if ports == nil || ports.mixed <= 0 {
-		return
-	}
-	// 异步查：这一刻连接已经可用，不该让出口信息查询（最多几秒）挡住「已连接」。
-	go func(mixed int) {
-		info, err := subout.FetchEgressInfo(mixed, 10*time.Second)
-		if err != nil || info.IP == "" {
-			return
-		}
-		b.mu.Lock()
-		// 端口没变才写：中途断开/重连会把 subPorts 换掉，写进旧会话的出口是错的。
-		if b.subPorts != nil && b.subPorts.mixed == mixed {
-			b.subEgressIP = info.IP
-			if info.Country != "" {
-				b.subEgressCountry = info.Country
-			}
-		}
-		b.mu.Unlock()
-	}(ports.mixed)
+	// Egress IP/geolocation lookup intentionally disabled.
 }
 
 // AltName 返回第 i 个候选在配置里对应的出口名（i=0 是首选）。

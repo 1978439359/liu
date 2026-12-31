@@ -3,8 +3,6 @@ package com.xiaohe.vpn.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -27,9 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -60,44 +56,12 @@ import com.xiaohe.vpn.VpnState
 import com.xiaohe.vpn.tr
 import kotlinx.coroutines.delay
 
-/**
- * 抽屉里的页面与外部链接。
- */
-object AppLinks {
-    const val APP_REPO = "https://github.com/example/xhwarp-android"
-    const val APP_RELEASES = "$APP_REPO/releases"
-    const val APP_ISSUES = "$APP_REPO/issues"
-    const val APP_PRIVACY = "$APP_REPO/blob/main/PRIVACY.md"
-    const val APP_LICENSE = "$APP_REPO/blob/main/LICENSE"
-
-    const val CORE_AWG_REPO = "https://github.com/amnezia-vpn/amneziawg-go"
-    const val CORE_GVISOR_REPO = "https://github.com/google/gvisor"
-    const val CORE_QUICGO_REPO = "https://github.com/quic-go/quic-go"
-    const val CORE_USQUE_REPO = "https://github.com/Diniboy1123/usque"
-
-    const val PSIPHON_REPO = "https://github.com/Psiphon-Labs/psiphon-tunnel-core"
-    const val PSIPHON_LICENSE = "$PSIPHON_REPO/blob/master/LICENSE"
-}
-
 /** 抽屉 / 菜单里的目的地。 */
 enum class Page(val title: String, val titleEn: String, val icon: ImageVector) {
     Mode("模式", "Mode", Icons.Filled.SwapHoriz),
     Settings("设置", "Settings", Icons.Filled.Settings),
     LanShare("局域网共享", "LAN sharing", Icons.Filled.Share),
     About("关于", "About", Icons.Filled.Info),
-    Privacy("隐私政策", "Privacy", Icons.Filled.Policy),
-    License("授权说明", "Licenses", Icons.Filled.Description),
-    Update("更新", "Updates", Icons.Filled.Refresh),
-}
-
-fun openUrl(ctx: Context, url: String) {
-    try {
-        ctx.startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    } catch (t: Throwable) {
-        EngineBridge.note("[ui] 打不开链接 $url: ${t.message}")
-    }
 }
 
 /** 极简抽屉菜单：功能入口与信息入口分组分隔，带选中态平滑配色。 */
@@ -108,7 +72,7 @@ fun MenuDrawer(
     onSelect: (Page) -> Unit,
 ) {
     val primaryPages = listOf(Page.Mode, Page.Settings)
-    val secondaryPages = listOf(Page.About, Page.Privacy, Page.License, Page.Update)
+    val secondaryPages = listOf(Page.About)
 
     Column(
         modifier = Modifier
@@ -270,32 +234,6 @@ fun AboutScreen(state: VpnState, lang: String = "zh", onBack: () -> Unit) {
             PathRow(tr(lang, "日志文件", "Log file"), EngineBridge.logPath(ctx))
         }
 
-        GroupHeader(tr(lang, "项目与组件", "Project & components"))
-        GroupedCard {
-            NavSettingRow("amneziawg-go", subtitle = tr(lang, "WG / AWG 传输", "WG / AWG core")) {
-                openUrl(ctx, AppLinks.CORE_AWG_REPO)
-            }
-            RowDivider()
-            NavSettingRow("gVisor", subtitle = tr(lang, "用户态网络栈", "Userspace netstack")) {
-                openUrl(ctx, AppLinks.CORE_GVISOR_REPO)
-            }
-            RowDivider()
-            NavSettingRow("usque / quic-go", subtitle = tr(lang, "MASQUE 传输", "MASQUE transport")) {
-                openUrl(ctx, AppLinks.CORE_USQUE_REPO)
-            }
-            RowDivider()
-            NavSettingRow("psiphon-tunnel-core", subtitle = tr(lang, "Psiphon 出口", "Psiphon egress")) {
-                openUrl(ctx, AppLinks.PSIPHON_REPO)
-            }
-            RowDivider()
-            NavSettingRow(tr(lang, "App 仓库", "App repository")) {
-                openUrl(ctx, AppLinks.APP_REPO)
-            }
-            RowDivider()
-            NavSettingRow(tr(lang, "问题反馈", "Report issue")) {
-                openUrl(ctx, AppLinks.APP_ISSUES)
-            }
-        }
     }
 }
 
@@ -317,124 +255,6 @@ private fun PathRow(label: String, path: String) {
             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
             color = MaterialTheme.colorScheme.onSurface,
         )
-    }
-}
-
-@Composable
-fun PrivacyScreen(lang: String = "zh", onBack: () -> Unit) {
-    val ctx = LocalContext.current
-    PageScaffold(
-        title = tr(lang, "隐私政策", "Privacy"),
-        backLabel = tr(lang, "返回", "Back"),
-        onBack = onBack,
-    ) {
-        Spacer(Modifier.height(8.dp))
-        GroupedCard {
-            Column(Modifier.padding(16.dp)) {
-                Text(
-                    tr(lang, "本地存储，零遥测", "Local only, zero telemetry"),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    tr(
-                        lang,
-                        "不收集、不上传任何用户数据；无统计分析、无广告。账号与日志仅保存在本机私有目录。",
-                        "No analytics, no ads, and no data collection. Credentials and logs stay in local app storage.",
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            RowDivider()
-            NavSettingRow(tr(lang, "查看完整隐私政策", "Full privacy policy")) {
-                openUrl(ctx, AppLinks.APP_PRIVACY)
-            }
-        }
-    }
-}
-
-@Composable
-fun LicenseScreen(lang: String = "zh", onBack: () -> Unit) {
-    val ctx = LocalContext.current
-    var showComponents by remember { mutableStateOf(true) }
-
-    PageScaffold(
-        title = tr(lang, "授权说明", "Licenses"),
-        backLabel = tr(lang, "返回", "Back"),
-        onBack = onBack,
-    ) {
-        Spacer(Modifier.height(8.dp))
-        GroupedCard {
-            Column(Modifier.padding(16.dp)) {
-                Text(
-                    tr(lang, "包含 GPL-3.0 开源组件", "Includes GPL-3.0 component"),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    tr(
-                        lang,
-                        "进程内集成 psiphon-tunnel-core（GPL-3.0），再分发需遵循其开源协议并提供对应源码。",
-                        "Embeds psiphon-tunnel-core (GPL-3.0). Redistribution must comply with GPL-3.0 terms.",
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            RowDivider()
-            NavSettingRow("Psiphon LICENSE (GPL-3.0)") {
-                openUrl(ctx, AppLinks.PSIPHON_LICENSE)
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        AccordionCard(
-            title = tr(lang, "第三方开源组件", "Third-party components"),
-            summary = "5",
-            expanded = showComponents,
-            onToggle = { showComponents = !showComponents },
-        ) {
-            NavSettingRow("amneziawg-go", subtitle = "WG / AWG") { openUrl(ctx, AppLinks.CORE_AWG_REPO) }
-            RowDivider()
-            NavSettingRow("gVisor", subtitle = "Userspace netstack") { openUrl(ctx, AppLinks.CORE_GVISOR_REPO) }
-            RowDivider()
-            NavSettingRow("quic-go", subtitle = "QUIC / HTTP3") { openUrl(ctx, AppLinks.CORE_QUICGO_REPO) }
-            RowDivider()
-            NavSettingRow("usque", subtitle = "MASQUE CONNECT-IP") { openUrl(ctx, AppLinks.CORE_USQUE_REPO) }
-            RowDivider()
-            NavSettingRow(tr(lang, "本应用许可证", "App license")) { openUrl(ctx, AppLinks.APP_LICENSE) }
-        }
-    }
-}
-
-@Composable
-fun UpdateScreen(state: VpnState, lang: String = "zh", onBack: () -> Unit) {
-    val ctx = LocalContext.current
-    PageScaffold(
-        title = tr(lang, "更新", "Updates"),
-        backLabel = tr(lang, "返回", "Back"),
-        onBack = onBack,
-    ) {
-        Spacer(Modifier.height(8.dp))
-        GroupedCard {
-            ValueSettingRow(tr(lang, "当前版本", "Current version"), "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-            RowDivider()
-            ValueSettingRow(tr(lang, "引擎版本", "Engine"), state.version.ifBlank { "—" })
-        }
-
-        Spacer(Modifier.height(12.dp))
-        GroupedCard {
-            NavSettingRow(tr(lang, "检查 GitHub Releases", "Check GitHub Releases")) {
-                openUrl(ctx, AppLinks.APP_RELEASES)
-            }
-            RowDivider()
-            NavSettingRow(tr(lang, "问题反馈", "Report issue")) {
-                openUrl(ctx, AppLinks.APP_ISSUES)
-            }
-        }
     }
 }
 

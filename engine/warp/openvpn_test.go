@@ -118,42 +118,6 @@ func TestOpenVPNTunFromPush(t *testing.T) {
 	}
 }
 
-func TestFetchMetaErrRejectsHTTPNon200(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/403" {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte("<html>forbidden</html>"))
-			return
-		}
-		_, _ = w.Write([]byte("ip=203.0.113.9\nloc=KR\n"))
-	}))
-	defer srv.Close()
-
-	if _, err := fetchMetaErr(context.Background(), srv.Client(), srv.URL+"/403"); err == nil {
-		t.Fatal("fetchMetaErr must reject HTTP 403 error pages")
-	}
-	body, err := fetchMetaErr(context.Background(), srv.Client(), srv.URL+"/ok")
-	if err != nil {
-		t.Fatalf("fetchMetaErr failed on 200: %v", err)
-	}
-	ip, cc := parseExitIPCountry(body)
-	if ip != "203.0.113.9" || cc != "KR" {
-		t.Fatalf("parseExitIPCountry = (%q, %q)", ip, cc)
-	}
-}
-
-func TestParseExitIPCountryFormats(t *testing.T) {
-	if ip, cc := parseExitIPCountry(`{"clientIp":"198.51.100.1","country":"SG"}`); ip != "198.51.100.1" || cc != "SG" {
-		t.Fatalf("meta json failed: %q %q", ip, cc)
-	}
-	if ip, _ := parseExitIPCountry(`{"ip":"198.51.100.2"}`); ip != "198.51.100.2" {
-		t.Fatalf("ipify json failed: %q", ip)
-	}
-	if ip, cc := parseExitIPCountry("<html>no ip here</html>"); ip != "" || cc != "" {
-		t.Fatalf("expected empty on html error body, got %q %q", ip, cc)
-	}
-}
-
 func TestBuildPsiphonConfigLoadsCleanly(t *testing.T) {
 	raw, err := os.ReadFile("../../app/src/main/assets/psiphon/client.config")
 	if err != nil {

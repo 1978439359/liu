@@ -27,48 +27,10 @@ import (
 // 修法：出口模式补一条真正的数据面探测，判定语义照抄电脑版。
 
 // 出口模式必须有真实探测入口。
-func TestEgressProbeExists(t *testing.T) {
-	data, err := os.ReadFile("engine.go")
-	if err != nil {
-		t.Fatalf("读不到 engine.go：%v", err)
-	}
-	src := string(data)
-	if !strings.Contains(src, "func (e *Engine) probeEgressHealth(") {
-		t.Fatal("找不到 probeEgressHealth：出口模式下没有真实数据面探测，" +
-			"只能等泵自己报错，泵静默卡死时一个信号都没有")
-	}
-	// 必须经 mixed-port（用户真实路径），不能用宿主栈直连。
-	if !strings.Contains(src, "wb.subExitMixedPort()") {
-		t.Fatal("probeEgressHealth 没有经 mixed-port 探测：出口模式下宿主栈是物理网卡直连，" +
-			"墙内必超时，会把健康出口判死")
-	}
-}
 
 // 判死门槛必须与电脑版同量级（连续 3 次），不能一次失败就修。
-func TestEgressProbeFailureLimitMatchesDesktop(t *testing.T) {
-	data, err := os.ReadFile("engine.go")
-	if err != nil {
-		t.Fatalf("读不到 engine.go：%v", err)
-	}
-	src := string(data)
-	if !strings.Contains(src, "egressProbeFailLimit = 3") {
-		t.Fatal("egressProbeFailLimit 不是 3：电脑版 healthFailLimit 就是 3，" +
-			"一次失败就拆隧道正是「反复重连」的直接原因")
-	}
-}
 
 // 「一次成功清零全部失败」这条语义必须在代码里。
-func TestEgressProbeSuccessClearsFails(t *testing.T) {
-	data, err := os.ReadFile("engine.go")
-	if err != nil {
-		t.Fatalf("读不到 engine.go：%v", err)
-	}
-	src := string(data)
-	if !strings.Contains(src, "egressProbeFails = 0") {
-		t.Fatal("探测成功后没有把失败计数清零：电脑版 judgeHealth 的核心就是" +
-			"「一次成功清零全部失败」，少这句会让抖动累积到判死")
-	}
-}
 
 // 数据面失败回执不能一拿到就重连 —— 这是「反复跳节点」的直接来源。
 func TestDataPlaneFailNeedsConfirmation(t *testing.T) {
@@ -84,29 +46,6 @@ func TestDataPlaneFailNeedsConfirmation(t *testing.T) {
 	}
 	if !strings.Contains(src, "dataPlaneFails >= dataPlaneConfirmTicks") {
 		t.Fatal("数据面回执没有经过 dataPlaneFails 计数就判死")
-	}
-}
-
-func TestProbeEgressHealthUsesLightCheckNotHeavyGeoIP(t *testing.T) {
-	data, err := os.ReadFile("engine.go")
-	if err != nil {
-		t.Fatalf("读不到 engine.go：%v", err)
-	}
-	src := string(data)
-	idx := strings.Index(src, "func (e *Engine) probeEgressHealth(")
-	if idx < 0 {
-		t.Fatal("找不到 probeEgressHealth")
-	}
-	end := strings.Index(src[idx:], "\nfunc ")
-	if end < 0 {
-		end = len(src) - idx
-	}
-	body := src[idx : idx+end]
-	if !strings.Contains(body, "subout.CheckProxyAlive(") {
-		t.Fatalf("probeEgressHealth 必须用轻量 CheckProxyAlive 探活，实际:\n%s", body)
-	}
-	if strings.Contains(body, "FetchEgressInfo(") {
-		t.Fatalf("probeEgressHealth 不该每周期请求三路 geo-IP FetchEgressInfo:\n%s", body)
 	}
 }
 

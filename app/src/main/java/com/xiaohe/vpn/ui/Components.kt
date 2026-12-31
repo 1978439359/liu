@@ -41,7 +41,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -336,38 +335,20 @@ fun AccordionCard(
 
 /** 轻量帮助提示按钮（?），点击弹出说明弹窗，保持主界面整洁。 */
 @Composable
-fun HelpTipButton(
-    title: String,
-    message: String,
-    closeLabel: String = "知道了",
-) {
+fun HelpTipButton(title: String, message: String, closeLabel: String = "知道了") {
     var open by remember { mutableStateOf(false) }
-    IconButton(
-        onClick = { open = true },
-        modifier = Modifier.size(28.dp),
-    ) {
-        Icon(
-            Icons.AutoMirrored.Outlined.HelpOutline,
-            contentDescription = title,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
-        )
-    }
-    if (open) {
-        AlertDialog(
-            onDismissRequest = { open = false },
-            title = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    message,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { open = false }) { Text(closeLabel) }
-            },
-        )
+    Column {
+        IconButton(onClick = { open = !open }, modifier = Modifier.size(28.dp)) {
+            Icon(Icons.AutoMirrored.Outlined.HelpOutline, contentDescription = title, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+        }
+        if (open) {
+            Surface(shape = RoundedCornerShape(AppRadius.Control), color = MaterialTheme.colorScheme.surfaceVariant) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = { open = false }) { Text(closeLabel) }
+                }
+            }
+        }
     }
 }
 

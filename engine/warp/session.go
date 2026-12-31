@@ -2,7 +2,6 @@ package warp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -362,7 +361,7 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			Endpoint:      endpoint,
 			RTT:           time.Since(start),
 		}
-		s.applyMeta(body)
+		// Exit IP/geolocation is intentionally not collected.
 		if s.ExitIP == "" && s.Country == "" {
 			if why != "" {
 				// why 非空说明这次「通过」没有证据：不是端点拒了 /meta，
@@ -397,24 +396,6 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 		//
 		// 打分之后 rememberVerified 取历史最大值（只升不降），下一轮 loadVerifiedBps
 		// 按速度降序把它排到候选最前，于是「用过一次好端点」= 以后都能命中它。
-		if o.OnVerified != nil && tn.stack() == nil && endpoint != "" &&
-			(o.Proto == "" || o.Proto == protoWG || o.Proto == protoAWG) {
-			go func() {
-				select {
-				case <-time.After(3 * time.Second):
-				case <-ctx.Done():
-					return
-				}
-				// ctx 是这次连接的上下文，连上之后可能已经被取消，测速自己用新的
-				// 背景上下文（12s 上限），失败返回 0 不影响已建立的隧道。
-				bps := measureSystemTunnelBps(context.Background(), speedProbeStreams)
-				if bps <= 0 {
-					return
-				}
-				o.OnVerified(endpoint, bps)
-				o.report(fmt.Sprintf("当前端点真实速度 ≈%d KB/s（已记入优选池，下次直接连最快的）", bps/1024))
-			}()
-		}
 		return s, nil
 	}
 
@@ -463,7 +444,7 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			var verifiedBps int64
 			bps := int64(0)
 			haveBps := false
-			if o.MinSpeedBps > 0 && speedTried < speedTries {
+			if false && o.MinSpeedBps > 0 && speedTried < speedTries {
 				if tn.stack() != nil {
 					bps, haveBps = measureUnderlayBps(ctx, tn, 4, 6*time.Second), true
 				} else if kb, ok := o.KnownBps[endpoint]; ok {
@@ -704,38 +685,55 @@ func preferPortFirst(ports []int, endpoint string) []int {
 	return out
 }
 
-// applyMeta 从隧道内拿到的 /meta 里读出真实出口。
-func (s *Session) applyMeta(body string) {
-	var m struct {
-		ClientIP string `json:"clientIp"`
-		Country  string `json:"country"`
-		Colo     struct {
-			IATA string `json:"iata"`
-			CCA2 string `json:"cca2"`
-		} `json:"colo"`
+// Counters reports local cumulative traffic counters (tx=upload, rx=download).
+// It never performs network I/O.
+func (s *Session) Counters() (tx, rx uint64) {
+	if s == nil {
+		return 0, 0
 	}
-	if err := json.Unmarshal([]byte(body), &m); err == nil {
-		s.ExitIP = m.ClientIP
-		s.Country = m.Country
-		s.Colo = m.Colo.IATA
-		if s.Country == "" {
-			s.Country = m.Colo.CCA2
+	if s.psiphon != nil {
+		if tx, rx, ok := s.psiphon.liveBytes(); ok {
+			return tx, rx
+		}
+		if iface := s.psiphon.tunIfaceForCounters(); iface != "" {
+			rxBytes, txBytes, ok := tunIfaceCounters(iface)
+			if ok {
+				return txBytes, rxBytes
+			}
 		}
 	}
-	if s.Country == "" {
-		// /meta 的 JSON 形状变过，用 trace 形式的解析兜一次。
-		if loc := parseMeta(body).loc; loc != "" {
-			s.Country = loc
-		}
+	if s.ovpn != nil {
+		return s.ovpn.counters()
 	}
-	// 第二个来源是 /cdn-cgi/trace 的纯文本。它只在 /meta 被拒时才用得上，
-	// 但被拒恰恰是某些 CN 出口的常态 —— 那时候界面不该空着。
-	if s.ExitIP == "" {
-		s.ExitIP = traceValue(body, "ip")
+	if s.tn != nil {
+		return s.tn.counters()
 	}
-	if s.Country == "" {
-		s.Country = traceValue(body, "loc")
+	return 0, 0
+}
+
+// CountersTrustworthy reports whether zero traffic can be treated as a real reading.
+func (s *Session) CountersTrustworthy() bool {
+	if s == nil || s.psiphon == nil {
+		return true
 	}
+	if _, _, ok := s.psiphon.liveBytes(); ok {
+		return true
+	}
+	return s.psiphon.tunIfaceForCounters() != ""
+}
+
+// DataPlaneFailReason exposes only internal tunnel failure notices to the engine.
+func (s *Session) DataPlaneFailReason() string {
+	if s == nil {
+		return ""
+	}
+	if s.psiphon != nil {
+		return s.psiphon.dataPlaneError()
+	}
+	if s.ovpn != nil {
+		return s.ovpn.FailureReason()
+	}
+	return ""
 }
 
 // startSocks 在本地开一个 SOCKS5，把流量导进这条会话的出口。
@@ -895,10 +893,10 @@ func (s *Session) socksPath() socksPath {
 		if s.ovpn == nil {
 			if st := s.tn.stack(); st != nil {
 				return socksPath{
-					dial:     st.tnet.DialContext,
-					dialUDP:  st.tnet.DialUDPContext,
-					inTunnel: true,
-					tnet:     st.tnet,
+					dial:             st.tnet.DialContext,
+					dialUDP:          st.tnet.DialUDPContext,
+					inTunnel:         true,
+					tnet:             st.tnet,
 					hostResolveFirst: s.hostResolveFirst,
 				}
 			}

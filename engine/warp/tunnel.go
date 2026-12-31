@@ -3,7 +3,6 @@ package warp
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -76,16 +75,8 @@ func newIPStackBuffered(local []netip.Addr, mtu, maxBuffer int) (tun.Device, *ip
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// 有缓存就用缓存 IP（省一次 DNS），没有就用请求本身给的地址。
-			//
-			// 以前这里无条件用 metaDialAddr()：解析失败时它返回空串，于是
-			// 连 `https://1.1.1.1/cdn-cgi/trace` 这种 IP 字面量也拨不出去 ——
-			// 一条完全正常的隧道被判成「数据面不通（隧道内请求超时）」。
-			// 真机日志里 14 个端点全被误判，就是这么来的。
-			if m := metaDialAddr(); m != "" {
-				addr = m
-			}
-			return tnet.DialContext(ctx, "tcp", addr)
+			// Use the requested tunnel-side destination unchanged; no metadata host override.
+			return tnet.DialContext(ctx, network, addr)
 		},
 	}
 	return tunDev, &ipStack{tnet: tnet, client: &http.Client{Transport: transport}}, nil
@@ -114,7 +105,7 @@ func newTunnel(run protoRun) (tunnel, error) {
 	return newWGTunnel(run.isAWG())
 }
 
-type wgTunnel struct {	// ipStack is nil in fd mode: there is no userspace netstack because the
+type wgTunnel struct { // ipStack is nil in fd mode: there is no userspace netstack because the
 	// packets come from the OS tun device instead.
 	*ipStack
 	dev *device.Device
@@ -236,47 +227,7 @@ func (t *wgTunnel) handshake(ctx context.Context, endpoint string, timeout time.
 	return waitHandshake(ctx, t.dev, timeout)
 }
 
-type probeTarget struct {
-	ip   netip.Addr
-	port int // 0 means "try the tunnel's whole port list"
-}
-
-func probeTargets(run protoRun, perPort bool, ips []netip.Addr, ports []int) []probeTarget {
-	if !run.isMASQUE() && !perPort {
-		targets := make([]probeTarget, len(ips))
-		for i, ip := range ips {
-			targets[i] = probeTarget{ip: ip}
-		}
-		return targets
-	}
-	targets := make([]probeTarget, 0, len(ips)*len(ports))
-	for _, ip := range ips {
-		for _, port := range ports {
-			targets = append(targets, probeTarget{ip: ip, port: port})
-		}
-	}
-	return targets
-}
-
-func tunnelProbe(ctx context.Context, t tunnel, target probeTarget, timeout time.Duration, pings int, wantMeta bool) (tr metaResult, endpoint string, ok bool, rtt time.Duration, loss float32, torn bool) {
-	ports := t.ports()
-	if target.port != 0 {
-		ports = []int{target.port}
-	}
-	for _, port := range ports {
-		endpoint = net.JoinHostPort(target.ip.String(), strconv.Itoa(port))
-		for attempt := 0; attempt < max(t.attempts(), 1); attempt++ {
-			if ctx.Err() != nil {
-				return metaResult{}, endpoint, false, 0, 0, false
-			}
-			if tr, rtt, loss, torn, ok = probeEndpoint(ctx, t, endpoint, timeout, pings, wantMeta); ok {
-				return tr, endpoint, true, rtt, loss, torn
-			}
-		}
-	}
-	return metaResult{}, endpoint, false, 0, 0, false
-}
-
+// tunnelConnect checks candidate endpoint handshakes for registration-through-tunnel.
 func tunnelConnect(ctx context.Context, t tunnel, ip netip.Addr, timeout time.Duration) bool {
 	for _, port := range t.ports() {
 		if t.handshake(ctx, net.JoinHostPort(ip.String(), strconv.Itoa(port)), timeout) {
@@ -286,19 +237,6 @@ func tunnelConnect(ctx context.Context, t tunnel, ip netip.Addr, timeout time.Du
 	return false
 }
 
-// measureUnderlayBps 在一条**已经验证过出口**的隧道里量一次多流吞吐（字节/秒）。
-//
-// 为什么要它（2026-11-28 两份日志对比）：
-//
-//	0.2.79 03:33：WARP 上游 1 流 ≈ 9708 KB/s，4 流 ≈ 17395 KB/s
-//	0.2.80 13:12：WARP 上游 1 流 ≈   16 KB/s，4 流 ≈   763 KB/s
-//
-// 同一条网络、同一份代码，差别只在**选到了哪个端点**。端点池里既有 17 MB/s
-// 的好端点，也有 0.7 MB/s 的坏端点，而 Dial 以前只取「第一个能过验证的」——
-// 于是赛风/OpenVPN 的上游速度全看运气。
-//
-// 用 4 流而不是 1 流：单流受窗口/拥塞控制影响极大（真机 1 流 16 KB/s、4 流
-// 763 KB/s），单流数字会把好端点误判成坏端点。
 func measureUnderlayBps(ctx context.Context, tn tunnel, streams int, timeout time.Duration) int64 {
 	bps, _ := measureUnderlayBpsReason(ctx, tn, streams, timeout)
 	return bps
@@ -330,371 +268,7 @@ func measureUnderlayBpsReason(ctx context.Context, tn tunnel, streams int, timeo
 	return bps, why
 }
 
-func probeEndpoint(ctx context.Context, t tunnel, endpoint string, timeout time.Duration, pings int, wantMeta bool) (tr metaResult, rtt time.Duration, loss float32, torn, ok bool) {
-	if !t.handshake(ctx, endpoint, timeout) {
-		return metaResult{}, 0, 0, false, false
-	}
-	st := t.stack()
-	if st == nil {
-		// fd 模式下没有 netstack，扫描路径的隧道内探测无从谈起。返回未通过，
-		// 而不是解引用空指针 —— 连接路径自己有走真实系统网络的验证。
-		return metaResult{}, 0, 0, false, false
-	}
-
-	// find-junk only asks whether the peer comes up, and the durability ping
-	// already proves the tunnel passes data - the meta fetch adds nothing.
-	if !wantMeta {
-		if pings <= 0 {
-			return metaResult{}, 0, 0, false, true
-		}
-		rtt, loss, torn = st.durability(pings, timeout)
-		return metaResult{}, rtt, loss, torn, true
-	}
-
-	body, ok := st.fetch(ctx, timeout)
-	if !ok {
-		return metaResult{}, 0, 0, false, false
-	}
-	if pings <= 0 {
-		return parseMeta(body), 0, 0, false, true
-	}
-	rtt, loss, torn = st.durability(pings, timeout)
-	return parseMeta(body), rtt, loss, torn, true
-}
-
-// A real DPI teardown stays dead across both bursts; transient loss does not,
-// so the second burst's numbers are the ones reported when the first was noise.
-// Running right after the meta fetch lets the burst read the tunnel's state once a
-// real request has already given DPI something to kill.
-func (s *ipStack) durability(count int, timeout time.Duration) (time.Duration, float32, bool) {
-	rtt, loss, torn := s.tunnelPing(count, timeout)
-	if !torn {
-		return rtt, loss, false
-	}
-	rtt2, loss2, torn2 := s.tunnelPing(count, timeout)
-	if !torn2 {
-		return rtt2, loss2, false
-	}
-	return rtt, loss, true
-}
-
-func (s *ipStack) fetch(ctx context.Context, timeout time.Duration) (string, bool) {
-	body, _, ok := s.fetchReason(ctx, timeout)
-	return body, ok
-}
-
-// fetchReason 与 fetch 相同，但把失败原因带出来。
-//
-// 没有原因时，「DNS 挂了」「出口拒了 /meta」「隧道真的没通」三种情况在日志里
-// 一模一样（都写成「数据面不通」），而它们的处理方式完全不同 —— 前两种会
-// 把能用的端点误判成死端点，真机已经踩过两次。
-func (s *ipStack) fetchReason(ctx context.Context, timeout time.Duration) (string, string, bool) {
-	return s.fetchReasonOpt(ctx, timeout, false)
-}
-
-// fetchReasonOpt 是 fetchReason 的可配置版本。
-//
-// strict=true：只通了 TCP、HTTPS 一个字节都没回来 → 判**不可用**。
-// 默认 false 保留「TCP 通了就算活」的宽松口径（不误杀慢端点，见下）。
-func (s *ipStack) fetchReasonOpt(ctx context.Context, timeout time.Duration, strict bool) (string, string, bool) {
-	// **只做 IP 字面量，失败即判死**。
-	//
-	// 数据面真通时 1-2 秒就返回；不通时最多 2.5 秒判失败，立刻换下一个端点。
-	// 不再试隧道内 DNS：节点拦 DNS 时那一步会把每个死端点拖到 8-10 秒，
-	// 真机日志里 awg 的 30s 预算只试了 3 个端点，只能一路回退 masque ——
-	// 这就是「更新节点/测延迟要一分多钟」的直接原因。
-	lit := 2500 * time.Millisecond
-	if strict {
-		// 严格口径下把窗口放宽到 6s：宁可多等这一跳，也不能把「其实能过数据、
-		// 只是冷启动慢」的端点当成死的（用户明确要求不允许误杀节点）。
-		lit = 6 * time.Second
-	}
-	if timeout > 0 && timeout < lit {
-		lit = timeout
-	}
-	litCtx, litCancel := context.WithTimeout(ctx, lit)
-	body, dialed, ok := s.fetchLiteral(litCtx, lit)
-	litCancel()
-	s.lastDialed.Store(dialed)
-	if ok {
-		return body, "", true
-	}
-	if ctx.Err() != nil {
-		return "", "隧道内请求超时", false
-	}
-	// TCP 三次握手过了就说明数据面在**双向转发** —— 通道是活的，只是这个
-	// 2.5s 窗口里 HTTPS 没跑完。真机诊断（2026-11-25）：
-	//
-	//	WARP 上游 1 流 ≈ 0 KB/s，4 流 ≈ 292 KB/s
-	//
-	// 单条冷启动 TCP 十几秒一个字节都不回来，而同一时刻 4 条并发流能跑满。
-	// 拿「单流 + 2.5s」当生死判据，会把成片能用的端点判死（用户原话：
-	// 「不允许误杀节点」），也是「刷新节点/测速要一分多钟」的直接原因。
-	// 所以这里按「TCP 通了 = 可用」放行，只写一条警告，出口 IP 留空由上层显示。
-	//
-	// strict 模式（RequireEgress）例外：调用方明确要「这条上游真的能传数据」，
-	// 只通 TCP 就放行会让它后面每一步都失败（见 Options.RequireEgress）。
-	if dialed {
-		if strict {
-			if errMsg, _ := s.lastLiteralErr.Load().(string); errMsg != "" {
-				return "", fmt.Sprintf("隧道内 TCP 能连，但 HTTPS 无响应（%s）（数据面不可用）", errMsg), false
-			}
-			return "", "隧道内 TCP 能连，但 HTTPS 没有任何响应（数据面不可用）", false
-		}
-		return "", "隧道内 TCP 已连通，但 HTTPS 没在预算内跑完（这一跳偏慢），判为可用", true
-	}
-	if errMsg, _ := s.lastLiteralErr.Load().(string); errMsg != "" {
-		return "", fmt.Sprintf("隧道内请求失败（%s）（数据面不通）", errMsg), false
-	}
-	return "", "隧道内请求失败（数据面不通）", false
-}
-
-// fetchLiteral 在隧道里直连 IP 字面量的 trace 端点，绕开 DNS。
-//
-// 两个端点**并行**（以前是各给一半预算、串行）：共用同一个上下文时，
-// 第一个端点超时就把时间吃光，第二个等于没试。并行之后每个都拿满 timeout，
-// 墙钟仍是 timeout。
-//
-// dialed 表示「至少有一条 TCP 连接真的建起来了」—— 它是「数据面活着」的
-// 直接证据（SYN 出去、SYN-ACK 回来），比 HTTPS 是否读完更稳。
-func (s *ipStack) fetchLiteral(ctx context.Context, timeout time.Duration) (body string, dialed, ok bool) {
-	var dialedFlag atomic.Bool
-	client := &http.Client{Timeout: timeout, Transport: &http.Transport{
-		DisableKeepAlives:   true,
-		TLSHandshakeTimeout: timeout,
-		DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
-			// addr 是 URL 里的 host:port；traceIPURLs 全是 IP 字面量，
-			// 所以这里不会触发解析。
-			c, err := s.tnet.DialContext(dctx, "tcp", addr)
-			if err == nil {
-				dialedFlag.Store(true)
-			}
-			return c, err
-		},
-	}}
-	if len(traceIPURLs) == 0 {
-		return "", false, false
-	}
-	s.lastLiteralErr.Store("")
-	type res struct {
-		body string
-		ok   bool
-		err  string
-	}
-	ch := make(chan res, len(traceIPURLs))
-	for _, u := range traceIPURLs {
-		url := u
-		go func() {
-			b, err := fetchMetaErr(ctx, client, url)
-			if err != nil {
-				ch <- res{err: fmt.Sprintf("%s: %s", url, shortLiteralErr(err))}
-				return
-			}
-			if ip, _ := parseExitIPCountry(b); ip == "" {
-				ch <- res{err: fmt.Sprintf("%s: 响应里没有 ip", url)}
-				return
-			}
-			ch <- res{body: b, ok: true}
-		}()
-	}
-	var lastErr string
-	for range traceIPURLs {
-		r := <-ch
-		if r.ok {
-			s.lastLiteralErr.Store("")
-			return r.body, true, true
-		}
-		if r.err != "" {
-			lastErr = r.err
-		}
-	}
-	if lastErr != "" {
-		s.lastLiteralErr.Store(lastErr)
-	}
-	return "", dialedFlag.Load(), false
-}
-
-func shortLiteralErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	if len(msg) > 96 {
-		return msg[:96] + "…"
-	}
-	return msg
-}
-
-// fetchHTTPSFallback queries domain-based metadata/trace endpoints inside the
-// tunnel stack without failing when literal IPs return non-200 or lack `ip=`.
-// When probeHostIP is non-empty, Cloudflare hosts dial that IP directly with
-// TLS SNI so broken node UDP:53 DNS never stalls verification.
-func (s *ipStack) fetchHTTPSFallback(ctx context.Context, probeHostIP string) (ip, country string, ok bool) {
-	if s == nil || s.tnet == nil {
-		return "", "", false
-	}
-	fctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	makeClient := func(useProbeIP bool) *http.Client {
-		return &http.Client{
-			Timeout: 6 * time.Second,
-			Transport: &http.Transport{
-				DisableKeepAlives:   true,
-				TLSHandshakeTimeout: 5 * time.Second,
-				DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
-					if useProbeIP && probeHostIP != "" {
-						if _, port, err := net.SplitHostPort(addr); err == nil {
-							return s.tnet.DialContext(dctx, "tcp", net.JoinHostPort(probeHostIP, port))
-						}
-					}
-					return s.tnet.DialContext(dctx, "tcp", addr)
-				},
-			},
-		}
-	}
-
-	type target struct {
-		url        string
-		useProbeIP bool
-	}
-	targets := []target{
-		{metaURL, true},
-		{traceURL, true},
-		{"https://api.ipify.org?format=json", false},
-		{"http://ip-api.com/json/?fields=status,query,countryCode", false},
-	}
-	type hit struct {
-		ip, country string
-	}
-	ch := make(chan hit, len(targets))
-	for _, tg := range targets {
-		tg := tg
-		go func() {
-			cli := makeClient(tg.useProbeIP)
-			b, good := fetchMeta(fctx, cli, tg.url)
-			if !good {
-				ch <- hit{}
-				return
-			}
-			parsedIP, parsedCC := parseExitIPCountry(b)
-			if parsedIP != "" {
-				ch <- hit{parsedIP, parsedCC}
-				return
-			}
-			ch <- hit{}
-		}()
-	}
-	for range targets {
-		select {
-		case h := <-ch:
-			if h.ip != "" {
-				return h.ip, h.country, true
-			}
-		case <-ctx.Done():
-			return "", "", false
-		}
-	}
-	return "", "", false
-}
-
-// measureUnderlaySingleBps 已删除（2026-11-29）。
-//
-// 它是「1 条流、500ms 预热、1s 窗口」的快速采样，曾用来判断「当前上游是不是
-// 被限速了，要不要换 masque」。这个用途是错的：在 RTT≈250ms 的跨境链路上，
-// 1 秒只够 4 个往返，量到的是 min(rcv窗口, cwnd)/RTT，不是带宽。
-//
-// 真机证据（同一时刻、同一条 awg 上游）：
-//
-//	[psiphon] 8.6.112.86:2408 上游实测 ≈4877 KB/s，达标          ← 4 流，正确
-//	[tunnel] 当前 awg 上游单流 ≈164 KB/s（偏慢），自动对比 masque 提速… ← 1 流，误判
-//	[tunnel] masque 单流 ≈247 KB/s（快于 awg ≈164 KB/s），切换为当前上游
-//
-// 结果是 39 Mbps 的 awg 被判成「偏慢」，换成了 2 Mbps 的 masque。用户看到的就是
-// 「WARP 模式什么协议都只有一两兆」。
-//
-// 需要「这条上游能给多少带宽」一律用 measureUnderlayBps（4 流、500ms 预热、
-// 1.2s 窗口）。需要「这个端点通不通」用 egressProbeReasonStrict，不要顺手测速。
-
-func (s *ipStack) speedTest(ctx context.Context) (float64, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, speedTimeout)
-	defer cancel()
-	if !resolveMetaAddr(reqCtx, s.tnet) {
-		return 0, false
-	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, speedURL, nil)
-	if err != nil {
-		return 0, false
-	}
-	req.Header.Set("Referer", metaReferer)
-
-	s.client.Timeout = speedTimeout
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return 0, false
-	}
-	defer resp.Body.Close()
-	return sampleThroughput(resp.Body)
-}
-
-func sampleThroughput(body io.Reader) (float64, bool) {
-	buf := make([]byte, 64<<10)
-	var got int64
-	var start time.Time
-	for {
-		n, err := body.Read(buf)
-		got += int64(n)
-		if start.IsZero() && got >= speedWarmupBytes {
-			got, start = 0, time.Now()
-		}
-		if err != nil {
-			break
-		}
-		if !start.IsZero() && time.Since(start) >= speedSample {
-			break
-		}
-	}
-	if start.IsZero() || got == 0 {
-		return 0, false
-	}
-	return mbits(got, time.Since(start)), true
-}
-
-func mbits(bytes int64, d time.Duration) float64 {
-	if d <= 0 || bytes <= 0 {
-		return 0
-	}
-	return float64(bytes) * 8 / 1e6 / d.Seconds()
-}
-
-var metaAddr atomic.Pointer[string]
-
-func metaDialAddr() string {
-	if p := metaAddr.Load(); p != nil {
-		return *p
-	}
-	return ""
-}
-
-// Resolved through the tunnel, not on the host: a host resolver can answer with
-// an address that only routes outside the tunnel. The first worker to get
-// through fills it in for the rest of the run. Deliberately not under a lock:
-// on a network where the lookup fails, workers holding one would time out one
-// after another instead of all at once.
-func resolveMetaAddr(ctx context.Context, tnet *netstack.Net) bool {
-	if metaAddr.Load() != nil {
-		return true
-	}
-	ips, err := tnet.LookupContextHost(ctx, metaHost)
-	if err != nil || len(ips) == 0 {
-		return false
-	}
-	addr := net.JoinHostPort(preferV4(ips), "443")
-	metaAddr.CompareAndSwap(nil, &addr)
-	return true
-}
-
-// The tunnel carries both families, but the meta fetch stays on v4
+// preferV4 selects an IPv4 address when available for tunnel-side DNS lookups.
 func preferV4(ips []string) string {
 	for _, ip := range ips {
 		if a, err := netip.ParseAddr(ip); err == nil && a.Is4() {
@@ -704,8 +278,6 @@ func preferV4(ips []string) string {
 	return ips[0]
 }
 
-// The netstack resolver is a separate knob from the ping destination: -ping-target
-// moves what TUN PING measures to, not where the tunnel resolves names.
 const tunnelDNS = "1.1.1.1"
 
 // pingTarget is set from -ping-target (flags.go) before any tunnel runs and may be

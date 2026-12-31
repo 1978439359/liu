@@ -1329,35 +1329,14 @@ func dialMasque(ctx context.Context, o Options) (*Session, error) {
 		}
 		o.report(fmt.Sprintf("%s 已建立 CONNECT-IP，验证出口…", endpoint))
 		start := time.Now()
-		body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
+		_, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
 		if !passed {
 			lastErr = fmt.Errorf("%s 连上但数据面不通（%s）", endpoint, why)
 			o.report(fmt.Sprintf("%s 数据面不通（%s），换下一个", endpoint, why))
 			continue
 		}
 		s := &Session{tn: tn, UnderlayProto: o.Proto, Endpoint: endpoint, RTT: time.Since(start)}
-		s.applyMeta(body)
-		if s.ExitIP == "" && s.Country == "" {
-			o.report("警告：出口信息解析为空（/meta 被拒），但数据面已验证")
-		} else {
-			// 带上 colo（实际接入的 Cloudflare 边缘机场代码）：出口 IP 是 CF 的共享
-		// NAT 地址，同一个 IP 在不同地理库里会被标成不同城市（上海/郑州都出现过）。
-		// 真正能区分线路的是 colo，不是 IP 归属地。
-		if s.Colo != "" {
-			o.report(fmt.Sprintf("出口 %s (%s, colo=%s)", s.ExitIP, s.Country, s.Colo))
-			// 出口 IP 都是 CF 的共享 NAT（这台机器上一直是 104.28.245.200），
-			// 决定速度的是**落到了哪个边缘**。中国网络连 162.159.198.x 有时会被
-			// 路由去美西（LAX/SJC），跨太平洋跑几十兆就是正常水平，不是账号或
-			// 代码退化 —— 直接说出来，省得用户对着「以前能跑几百兆」反复重试。
-			if farColo(s.Colo) {
-				o.report(fmt.Sprintf(
-					"提示：本次落地 %s（跨太平洋），下行通常只有几十兆；"+
-						"想跑满可以换 AWG/WG，或断开重连换一个边缘", s.Colo))
-			}
-		} else {
-			o.report(fmt.Sprintf("出口 %s (%s)", s.ExitIP, s.Country))
-		}
-		}
+		o.report(fmt.Sprintf("%s 数据面 readiness 已通过（不查询出口元数据）", endpoint))
 		// 与 session.go 一致：fd 模式也要开本地 SOCKS（本地代理 / 局域网共享）。
 		if o.SocksListen != "" {
 			if !s.startSocksAt(ctx, o.SocksListen, o.report, o.Rules, o.SocksInternal) && o.SocksRequired {

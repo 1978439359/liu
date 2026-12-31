@@ -1,6 +1,5 @@
 package com.xiaohe.vpn.ui
 
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -35,7 +34,6 @@ import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -447,28 +445,7 @@ fun SettingsScreen(
                     value = cnInfo ?: tr(lang, "读取中…", "Loading…"),
                 )
                 RowDivider()
-                NavSettingRow(
-                    title = tr(lang, "更新路由表", "Update CN routes"),
-                    subtitle = cnActionMsg,
-                    value = if (updatingCn) tr(lang, "更新中…", "Updating…") else "",
-                    valueColor = if (cnActionErr) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                    enabled = !updatingCn,
-                    onClick = {
-                        updatingCn = true
-                        cnActionMsg = ""
-                        cnActionErr = false
-                        cnScope.launch {
-                            cnInfo = tr(lang, "更新中…", "Updating…")
-                            val r = withContext(Dispatchers.IO) { EngineBridge.refreshCNRoutes(ctx) }
-                            EngineBridge.note("[ui] $r")
-                            cnActionMsg = r
-                            cnActionErr = r.contains("失败") || r.contains("错误")
-                            cnInfo = withContext(Dispatchers.IO) { EngineBridge.cnRoutesText(ctx) }
-                            EngineBridge.syncRules(ctx, settings.rulePolicy, settings.ruleText)
-                            updatingCn = false
-                        }
-                    },
-                )
+
             }
 
             // ---------------- 界面与维护 ----------------
@@ -505,7 +482,7 @@ fun SettingsScreen(
                     title = tr(lang, "清空日志", "Clear logs"),
                     valueColor = MaterialTheme.colorScheme.error,
                     showChevron = false,
-                    onClick = { clearLogsConfirm = true },
+                    onClick = { onClearLogs() },
                 )
             }
 
@@ -586,26 +563,6 @@ fun SettingsScreen(
         }
     }
 
-    if (clearLogsConfirm) {
-        AlertDialog(
-            onDismissRequest = { clearLogsConfirm = false },
-            title = { Text(tr(lang, "清空日志", "Clear logs")) },
-            text = { Text(tr(lang, "确定清除界面日志与本地日志文件？", "Delete all runtime and saved log files?")) },
-            confirmButton = {
-                TextButton(onClick = {
-                    clearLogsConfirm = false
-                    onClearLogs()
-                }) {
-                    Text(tr(lang, "清空", "Clear"), color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { clearLogsConfirm = false }) {
-                    Text(tr(lang, "取消", "Cancel"))
-                }
-            },
-        )
-    }
 
     if (regionPicker) {
         val liveState by EngineBridge.state.collectAsStateWithLifecycle()
@@ -625,7 +582,7 @@ fun SettingsScreen(
             errorNote = regionUpdateError,
             probes = regionProbes,
             logs = liveState.logs,
-            onProbe = { probeRegions() },
+            onProbe = {},
             onUpdate = { updateRegions() },
             onCancel = {
                 EngineBridge.note("[ui] 已停止 Psiphon 地区刷新/测延迟")
@@ -677,17 +634,17 @@ fun SettingsScreen(
                 nodeVersion++
             },
             onProbe = {
-                if (!probing && probeJob?.isActive != true) {
+                if (false && !probing && probeJob?.isActive != true) {
                     if (EngineBridge.state.value.isBusy) {
                         val msg = tr(lang, "正在连接或断开，请完成后再测速", "Busy connecting; wait before probing")
                         EngineBridge.note("[ui] $msg")
-                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+
                     } else if (EngineBridge.longTaskRunning(ctx)) {
                         // 引擎侧还有任务（弹窗关掉再打开时本地状态会丢，只有引擎知道
                         // 真实情况）。这时**不能**开新一轮，也不能清零已有进度。
                         val msg = tr(lang, "已有节点刷新或测速在进行，请等它结束", "A probe is already running")
                         EngineBridge.note("[ui] $msg")
-                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+
                     } else {
                         probing = true
                         probeJob = ovpnScope.launch {
@@ -751,7 +708,7 @@ fun SettingsScreen(
                     if (EngineBridge.state.value.isBusy) {
                         val msg = tr(lang, "正在连接或断开，请完成后再刷新", "Busy connecting; wait before refreshing")
                         EngineBridge.note("[ui] $msg")
-                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+
                     } else {
                         refreshing = true
                         refreshJob = ovpnScope.launch {
@@ -843,11 +800,7 @@ private fun PsiphonRegionSheet(
                     Text(tr(lang, "停止", "Stop"), color = MaterialTheme.colorScheme.error)
                 }
             }
-            TextButton(
-                onClick = onProbe,
-                enabled = !probing && !updating && regions.isNotEmpty(),
-                contentPadding = PaddingValues(horizontal = 8.dp),
-            ) {
+             {
                 // 只测延迟（用户 2026-11-28 要求）：地区列表用来选落地国家，
                 // 要的是「连上之后一跳多久」，不是下载带宽。
                 Text(
@@ -995,11 +948,7 @@ private fun OpenVpnNodeSheet(
                     Text(tr(lang, "停止", "Stop"), color = MaterialTheme.colorScheme.error)
                 }
             }
-            TextButton(
-                onClick = onProbe,
-                enabled = !probing && !refreshing && nodes.isNotEmpty(),
-                contentPadding = PaddingValues(horizontal = 8.dp),
-            ) {
+             {
                 Text(if (probing) tr(lang, "测速中", "Probing") else tr(lang, "测速", "Probe"))
             }
             TextButton(

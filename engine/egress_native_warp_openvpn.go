@@ -166,11 +166,11 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 	//
 	// 必须在 warp.Apply 之后：Apply 会重设 fd / MTU 等全局状态。
 	baseSess, berr := warp.Dial(ctx, warp.Options{
-		Proto:            req.Proto,
-		Endpoint:         req.Endpoint,
-		Prefer:           b.preferEndpoint(req.Proto),
-		PreferList:       b.loadVerified(req.Proto, 8),
-		KnownBps:         b.loadVerifiedBps(req.Proto, 8),
+		Proto:      req.Proto,
+		Endpoint:   req.Endpoint,
+		Prefer:     b.preferEndpoint(req.Proto),
+		PreferList: b.loadVerified(req.Proto, 8),
+		KnownBps:   b.loadVerifiedBps(req.Proto, 8),
 		OnVerified: func(endpoint string, bps int64) {
 			b.rememberVerified(req.Proto, endpoint, bps)
 		},
@@ -256,7 +256,7 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 	b.subEgressKind = "openvpn"
 	b.mu.Unlock()
 
-	exitIP, exitCountry := b.SubEgressInfo()
+	exitIP, exitCountry := "", ""
 	if exitCountry == "" {
 		exitCountry = b.openvpnCountryLocked()
 	}
@@ -274,10 +274,12 @@ func (b *warpBackend) openvpnCountryLocked() string {
 	defer b.mu.Unlock()
 	return b.openvpnCountry
 }
+
 // connectNativeWARPOpenVPN 用原生出站建 WARP + OpenVPN 出口。
 //
 // 数据面：系统 tun（Kotlin 已建）→ mihomo tun 入站 → openvpn 出站
-//         → warp-bridge SOCKS → 本引擎 WARP netstack → VPN Gate 服务器
+//
+//	→ warp-bridge SOCKS → 本引擎 WARP netstack → VPN Gate 服务器
 //
 // 与老路径相比，改变的是「流量谁在搬」：
 //
@@ -386,11 +388,11 @@ func (b *warpBackend) startNativeWARPOpenVPNKernel(
 		// 中间没有本地 SOCKS 跳。真机实测同一节点两条路径差 68 倍
 		// （本引擎客户端 22.5 MB/s vs 经桥的出口 329 KB/s），差别就在这一跳。
 		// warpBase 为空时 BuildConfig 会回落到 warp-bridge，行为与以前一致。
-		WARPBase:   warpBase,
-		MixedPort:  mixedPort,
-		DNSPort:    dnsPort,
-		APIPort:    apiPort,
-		Interface:  iface,
+		WARPBase:  warpBase,
+		MixedPort: mixedPort,
+		DNSPort:   dnsPort,
+		APIPort:   apiPort,
+		Interface: iface,
 		// **节点列表留空**：WARP 模式的前置不是订阅节点，而是 warp-bridge。
 		// BuildConfig 在没有节点但有出口时会让出口直接 dialer-proxy 到 bridge，
 		// 不建「订阅节点」组（见那边 len(names)==0 的分支）。

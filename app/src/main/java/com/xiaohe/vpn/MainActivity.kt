@@ -35,13 +35,10 @@ import com.xiaohe.vpn.ui.AboutScreen
 import com.xiaohe.vpn.ui.AppPickerScreen
 import com.xiaohe.vpn.ui.HomeScreen
 import com.xiaohe.vpn.ui.LanShareScreen
-import com.xiaohe.vpn.ui.LicenseScreen
 import com.xiaohe.vpn.ui.MenuDrawer
 import com.xiaohe.vpn.ui.ModeScreen
 import com.xiaohe.vpn.ui.Page
-import com.xiaohe.vpn.ui.PrivacyScreen
 import com.xiaohe.vpn.ui.SettingsScreen
-import com.xiaohe.vpn.ui.UpdateScreen
 import com.xiaohe.vpn.ui.XiaoheTheme
 import com.xiaohe.vpn.ui.formatPackageList
 import com.xiaohe.vpn.ui.parsePackageList
@@ -53,7 +50,7 @@ import kotlinx.coroutines.launch
  * 所以这里只做三件事：申请系统 VPN 授权、把点击转成 Service 的 Intent、切页面。
  *
  * 页面模型：`current == null` 就是首页；左侧三条杠打开抽屉（占屏宽 3/4），
- * 抽屉里是 设置 / 关于 / 隐私政策 / 授权说明 / 更新。刻意不做多 Activity：
+ * 抽屉里是 设置 / 关于。刻意不做多 Activity：
  * 引擎是进程内单例，页面也只是同一个 Compose 树里的分支。
  */
 class MainActivity : ComponentActivity() {
@@ -309,9 +306,6 @@ class MainActivity : ComponentActivity() {
                 )
 
                 Page.About.name -> AboutScreen(state = state, lang = settings.lang, onBack = back)
-                Page.Privacy.name -> PrivacyScreen(lang = settings.lang, onBack = back)
-                Page.License.name -> LicenseScreen(lang = settings.lang, onBack = back)
-                Page.Update.name -> UpdateScreen(state = state, lang = settings.lang, onBack = back)
             }
         }
     }

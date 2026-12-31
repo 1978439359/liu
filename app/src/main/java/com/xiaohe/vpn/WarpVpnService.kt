@@ -1403,49 +1403,7 @@ class WarpVpnService : VpnService() {
      * 关键点是**不追求下满**：预算到点就按已收到的字节算速度。慢节点（14 KB/s）
      * 下满 512 KiB 要 36 秒，等它下完等于把「换点」本身变成卡顿。
      */
-    private suspend fun measureExitBps(): Long = withContext(Dispatchers.IO) {
-        val startNs = System.nanoTime()
-        val total = java.util.concurrent.atomic.AtomicLong(0)
-
-        // **必须并发多流**。单流 TCP 在跨境线路上被慢启动 + 丢包恢复拖死：
-        // 200ms RTT 下 8 秒里往往只跑到几十 KB/s，而节点实际能给几百 KB/s。
-        // 真机上「自动」就是被这个偏低的读数带着一路换点/选错节点，用户看到的
-        // 是「明明能跑却只有 0.x 兆」。4 条并发能在一两秒内把带宽打满，读数才
-        // 是节点真实能力，也才对得起「选最快的那个」这个要求。
-        val jobs = (0 until SPEED_PROBE_STREAMS).map {
-            launch(Dispatchers.IO) {
-                var got = 0L
-                try {
-                    val conn = URL(
-                        "https://speed.cloudflare.com/__down?bytes=" + OPENVPN_SPEED_PROBE_BYTES
-                    ).openConnection() as HttpURLConnection
-                    conn.connectTimeout = 5_000
-                    conn.readTimeout = 4_000
-                    conn.inputStream.use { ins ->
-                        val buf = ByteArray(32 * 1024)
-                        while (got < OPENVPN_SPEED_PROBE_BYTES) {
-                            val n = ins.read(buf)
-                            if (n <= 0) break
-                            got += n
-                            total.addAndGet(n.toLong())
-                            if (elapsedMs(startNs) >= OPENVPN_SPEED_PROBE_BUDGET_MS) break
-                        }
-                    }
-                } catch (t: Throwable) {
-                    // 中途超时/断流都可能已经收到一部分：照样按实收字节算，
-                    // 「有一点点但很慢」正是要判成慢的那种情况。
-                    if (got <= 0) {
-                        EngineBridge.note("[vpn] 测速流中断：${t.message ?: t.toString()}")
-                    }
-                }
-            }
-        }
-        jobs.forEach { runCatching { it.join() } }
-
-        val ms = elapsedMs(startNs)
-        val got = total.get()
-        if (got <= 0 || ms < 50) 0L else got * 1000 / ms
-    }
+    private suspend fun measureExitBps(): Long = 0L
 
     private fun elapsedMs(startNs: Long): Long = (System.nanoTime() - startNs) / 1_000_000
 

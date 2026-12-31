@@ -41,14 +41,6 @@ func dialViaSOCKS(ctx context.Context, socksAddr, addr string, timeout time.Dura
 	return d.Dial("tcp", addr)
 }
 
-func fetchExit(ctx context.Context, tn tunnel, timeout time.Duration) (metaResult, bool) {
-	body, ok := tn.stack().fetch(ctx, timeout)
-	if !ok {
-		return metaResult{}, false
-	}
-	return parseMeta(body), true
-}
-
 // The warning comes before the address on purpose: the address is what gets
 // copied, so the reader has to pass the caveat to reach it.
 
