@@ -151,7 +151,7 @@ fn subscription_file_renders_config_and_starts_mihomo() {
             );
         }
     });
-    let delay = xehnext_core::delay::measure_delay(api_stub, "Local Proxy", "http://example.com/", 3000);
+    let delay = xehnext_core::delay::measure_delay(api_stub, "Local Proxy", "http://127.0.0.1:9/", 3000);
     assert_eq!(delay.expect("delay API client"), 42);
     let _ = api_thread.join();
     let _ = api; // the live mihomo API port was verified by readiness earlier

@@ -75,9 +75,8 @@ impl Default for EngineConfig {
         Self {
             mixed_port: 7890,
             api_port: 9090,
-            // Same probe as the Go client (gstatic generate_204): some proxy
-            // providers / CDN nodes reject plain http://example.com/ with 400.
-            probe_url: "http://www.gstatic.com/generate_204".into(),
+            // Compatibility field; readiness is local core state, not a URL probe.
+            probe_url: String::new(),
             gogc: std::env::var("XEHN_GOGC").ok(),
             gomemlimit: if gomemlimit.is_empty() {
                 None
@@ -289,15 +288,7 @@ pub fn with_subscription_underlay<T>(
                     svc.stop();
                     return Err("subscription underlay api not bound".into());
                 }
-                if let Err(e) = crate::delay::measure_delay(
-                    api,
-                    "SUB-EXIT",
-                    "http://www.gstatic.com/generate_204",
-                    6000,
-                ) {
-                    svc.stop();
-                    return Err(format!("subscription underlay {active} not healthy: {e}"));
-                }
+
                 let out = f(mixed);
                 svc.stop();
                 return out;
@@ -341,15 +332,7 @@ pub fn with_subscription_underlay<T>(
     log(&format!(
         "temporary subscription underlay via {active} ({source})"
     ));
-    if let Err(e) = crate::delay::measure_delay(
-        api,
-        "SUB-EXIT",
-        "http://www.gstatic.com/generate_204",
-        6000,
-    ) {
-        sidecar.stop(&mut |_| {});
-        return Err(format!("subscription underlay {active} not healthy: {e}"));
-    }
+
     let out = f(mixed);
     sidecar.stop(&mut |_| {});
     out

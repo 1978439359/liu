@@ -1,4 +1,4 @@
-//! Minimal HTTP status probes for the outbound health checks.
+//! Minimal HTTP status helper for localhost-managed sidecar readiness.
 //!
 //! Deliberately dependency-free: one GET over a TCP socket, parse the status
 //! line, close. No connection pooling, no redirects, no body handling.
@@ -91,9 +91,12 @@ fn apply_timeouts(stream: &TcpStream, deadline: Instant) -> Result<(), String> {
     Ok(())
 }
 
-/// GET `url` directly (no proxy) and return its HTTP status code.
-pub fn probe_url_direct(url: &str, deadline: Instant) -> Result<u16, String> {
+/// GET a localhost sidecar readiness URL and return its HTTP status code.
+pub fn probe_local_url(url: &str, deadline: Instant) -> Result<u16, String> {
     let (host, port, path) = parse_http_url(url)?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err("sidecar readiness URL must use localhost".into());
+    }
     let addr = resolve(&host, port)?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -109,119 +112,14 @@ pub fn probe_url_direct(url: &str, deadline: Instant) -> Result<u16, String> {
 
 /// GET `url` through an HTTP proxy on `127.0.0.1:proxy_port` (the mixed port
 /// of mihomo speaks plain HTTP proxy) and return the origin status code.
-pub fn probe_url_via_http_proxy(
-    proxy_port: u16,
-    url: &str,
-    deadline: Instant,
-) -> Result<u16, String> {
-    let (host, port, path) = parse_http_url(url)?;
-    let addr = SocketAddr::from(([127, 0, 0, 1], proxy_port));
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err("deadline exceeded".into());
-    }
-    let stream = TcpStream::connect_timeout(&addr, remaining)
-        .map_err(|e| format!("connect proxy 127.0.0.1:{proxy_port}: {e}"))?;
-    apply_timeouts(&stream, deadline)?;
-    let absolute = format!("http://{host}:{port}{path}");
-    let request = format!(
-        "GET {absolute} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: xehn-health/1\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
-    );
-    status_over_stream(stream, &request)
-}
+
 
 /// GET `url` through the mixed-port HTTP proxy and return the response body as
 /// UTF-8 text (used for the post-connect exit-IP lookup). Handles
 /// `Content-Length`, `Transfer-Encoding: chunked` and close-delimited bodies.
-pub fn fetch_via_http_proxy(
-    proxy_port: u16,
-    url: &str,
-    deadline: Instant,
-    max_bytes: usize,
-) -> Result<String, String> {
-    let (host, port, path) = parse_http_url(url)?;
-    let addr = SocketAddr::from(([127, 0, 0, 1], proxy_port));
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err("deadline exceeded".into());
-    }
-    let mut stream = TcpStream::connect_timeout(&addr, remaining)
-        .map_err(|e| format!("connect proxy 127.0.0.1:{proxy_port}: {e}"))?;
-    apply_timeouts(&stream, deadline)?;
-    let absolute = format!("http://{host}:{port}{path}");
-    let request = format!(
-        "GET {absolute} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: xehn/1\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("send: {e}"))?;
-    let mut raw: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if raw.len() > max_bytes + 8192 {
-                    break;
-                }
-            }
-            Err(e) => return Err(format!("read: {e}")),
-        }
-    }
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed proxy response".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..split]).to_string();
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| format!("bad status line: {status_line}"))?;
-    if code != 200 {
-        return Err(format!("HTTP {code}"));
-    }
-    let mut chunked = false;
-    for l in lines {
-        let lower = l.to_ascii_lowercase();
-        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-            chunked = true;
-        }
-    }
-    let body = &raw[split + 4..];
-    let bytes = if chunked {
-        decode_chunked(body, max_bytes)
-    } else {
-        body[..body.len().min(max_bytes)].to_vec()
-    };
-    Ok(String::from_utf8_lossy(&bytes).to_string())
-}
 
-fn decode_chunked(mut body: &[u8], max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(pos) = body.windows(2).position(|w| w == b"\r\n") {
-        let size_str = String::from_utf8_lossy(&body[..pos]);
-        let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16)
-            .unwrap_or(0);
-        body = &body[pos + 2..];
-        if size == 0 || body.len() < size {
-            break;
-        }
-        let take = size.min(max_bytes.saturating_sub(out.len()));
-        out.extend_from_slice(&body[..take]);
-        body = &body[size..];
-        if body.starts_with(b"\r\n") {
-            body = &body[2..];
-        }
-        if out.len() >= max_bytes {
-            break;
-        }
-    }
-    out
-}
+
+
 
 /// GET a control URL (e.g. mihomo's `/version`) with extra request headers.
 pub fn probe_control(
@@ -231,6 +129,9 @@ pub fn probe_control(
     headers: &[(&str, &str)],
     deadline: Instant,
 ) -> Result<u16, String> {
+    if addr_host != "127.0.0.1" && addr_host != "localhost" {
+        return Err("control probe address must use localhost".into());
+    }
     let addr = resolve(addr_host, port)?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {

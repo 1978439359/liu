@@ -350,15 +350,14 @@ struct EndpointEntry {
     family: String,
     endpoint: String,
     delay_ms: u64,
-    /// Steady-state download throughput measured by the scan's ranking probe
-    /// (0 = not measured yet). Mirrors Go's `cachedEndpoint.Speed`.
+    /// Kept for compatibility with older cache files; new scans never measure it.
     #[serde(default)]
     speed_mbps: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct EndpointCache {
-    /// 2 = Go-pool scan with throughput ranking; older caches are rescanned.
+    /// 3 = candidate-connect scan without throughput probes.
     #[serde(default)]
     version: u32,
     #[serde(default)]
@@ -368,12 +367,8 @@ struct EndpointCache {
 /// Cache format written by this build. Older files (version 0/1) only hold a
 /// handful of fixed endpoints and latency-only ordering, so they are ignored
 /// and the bootstrap rescans the Go pools.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const SCAN_WORKERS: usize = 3;
-const SPEED_PROBE_TOP: usize = 4;
-const SPEED_PROBE_SECS: u64 = 3;
-const SPEED_STREAMS: usize = 4;
-const SPEED_URL: &str = "https://speed.cloudflare.com/__down?bytes=200000000";
 
 pub fn endpoint_cache_path() -> PathBuf {
     crate::data_dir().join("warp-endpoints.json")
@@ -397,32 +392,14 @@ fn save_endpoint_cache(cache: &EndpointCache) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))
 }
 
-/// Go's `betterEndpoint` ranking: measured throughput wins over unmeasured,
-/// two measured speeds only decide when one is >= 1.5x the other (a small edge
-/// is noise), and latency breaks ties.
+/// Rank only by the candidate handshake result; no throughput probe is used.
 fn entry_better(a: &EndpointEntry, b: &EndpointEntry) -> bool {
-    let (am, bm) = (a.speed_mbps > 0.0, b.speed_mbps > 0.0);
-    match (am, bm) {
-        (true, false) => return true,
-        (false, true) => return false,
-        (true, true) => {
-            if a.speed_mbps >= b.speed_mbps * 1.5 {
-                return true;
-            }
-            if b.speed_mbps >= a.speed_mbps * 1.5 {
-                return false;
-            }
-        }
-        _ => {}
-    }
     match (a.delay_ms == 0, b.delay_ms == 0) {
-        (false, true) => return true,
-        (true, false) => return false,
-        _ => {}
+        (false, true) => true,
+        (true, false) => false,
+        _ => a.delay_ms < b.delay_ms,
     }
-    a.delay_ms < b.delay_ms
 }
-
 /// True when a scan-version cache exists for this protocol/family. Old caches
 /// (latency-only fixed endpoints) return false so the bootstrap rescans.
 pub fn cache_is_fresh(proto: WarpProto, family: &str) -> bool {
@@ -450,8 +427,7 @@ pub fn cache_is_fresh(proto: WarpProto, family: &str) -> bool {
     })
 }
 
-/// Cached working endpoints for one protocol/family, best first (throughput
-/// ranked when measured, then latency).
+/// Cached working endpoints for one protocol/family, ordered by candidate result.
 pub fn cached_endpoints(proto: WarpProto, family: &str) -> Vec<String> {
     if proto.is_masque() {
         return Vec::new();
@@ -485,10 +461,8 @@ pub fn cached_endpoints(proto: WarpProto, family: &str) -> Vec<String> {
     group.into_iter().map(|e| e.endpoint).collect()
 }
 
-/// Remember a working endpoint. Updates the latency without reordering a
-/// slower endpoint ahead of a faster one (the old "insert at front on every
-/// health success" is what kept a 1786 ms edge first and capped downloads at
-/// ~18 Mbps). Keeps any measured throughput; capped at 8 per protocol/family.
+/// Remember a working endpoint and keep the candidate list bounded locally.
+/// This is updated only by the WARP endpoint-selection path.
 pub fn record_endpoint(proto: WarpProto, family: &str, endpoint: &str, delay_ms: u64) {
     if endpoint.is_empty() {
         return;
@@ -553,144 +527,13 @@ fn push_log(logs: &std::sync::Arc<Mutex<Vec<String>>>, line: String) {
     }
 }
 
-/// Download speed through a running mixed port: `SPEED_STREAMS` concurrent
-/// range downloads against Cloudflare's speed endpoint (the same 4-stream
-/// steady-state probe the Go client uses to rank endpoints). Returns aggregate
-/// Mbps, or 0 when the probe could not run.
-fn curl_speed(port: u16) -> f64 {
-    let mut cmd = std::process::Command::new("curl.exe");
-    cmd.args([
-        "-sS",
-        "-L",
-        "--http1.1",
-        "-m",
-        &SPEED_PROBE_SECS.to_string(),
-        "-H",
-        "Referer: https://speed.cloudflare.com",
-        "-x",
-        &format!("http://127.0.0.1:{port}"),
-        "-o",
-        "NUL",
-        "-w",
-        "%{http_code} %{speed_download}",
-        SPEED_URL,
-    ]);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.output() {
-        Ok(out) => {
-            let s = String::from_utf8_lossy(&out.stdout);
-            let parts: Vec<&str> = s.split_whitespace().collect();
-            if parts.len() >= 2 && parts[0] == "200" {
-                parts[1].parse::<f64>().unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        }
-        Err(_) => 0.0,
-    }
-}
-
 fn prefer_xcore_for_warp(_proto: WarpProto) -> bool {
     !std::env::var("XEHN_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn measure_endpoint_speed(
-    acct: &WarpAccount,
-    proto: WarpProto,
-    family: &str,
-    ep: &str,
-    mtu: i32,
-    mihomo_bin: &Path,
-    dir: &Path,
-) -> f64 {
-    if prefer_xcore_for_warp(proto) {
-        let yaml = match warpconf::render_warp_config(acct, proto, ep, family, mtu, 0, 0) {
-            Ok(y) => y,
-            Err(_) => return 0.0,
-        };
-        let mut svc = match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
-            Ok(s) => s,
-            Err(_) => return 0.0,
-        };
-        let mixed = svc.socks_addr.port();
-        let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-        let mut mbps = 0.0;
-        if api != 0
-            && crate::delay::measure_delay(api, "WARP", "http://www.gstatic.com/generate_204", 4000)
-                .is_ok()
-        {
-            let total: f64 = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..SPEED_STREAMS)
-                    .map(|_| {
-                        let port = mixed;
-                        scope.spawn(move || curl_speed(port))
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).sum()
-            });
-            mbps = total * 8.0 / 1e6;
-        }
-        svc.stop();
-        return mbps;
-    }
-    let mixed = free_port();
-    let api = free_port();
-    if mixed == 0 || api == 0 || mixed == api {
-        return 0.0;
-    }
-    let yaml = match warpconf::render_warp_config(acct, proto, ep, family, mtu, mixed, api) {
-        Ok(y) => y,
-        Err(_) => return 0.0,
-    };
-    if mihomo::write_config_atomic(dir, &yaml).is_err() {
-        return 0.0;
-    }
-    let mut spec = SidecarSpec::new("mihomo-speed", mihomo_bin.to_path_buf());
-    spec.args = vec!["-d".into(), dir.to_string_lossy().into_owned()];
-    spec.cwd = Some(dir.to_path_buf());
-    spec.log_path = Some(dir.join("mihomo.log"));
-    spec.ready = ReadyProbe::Http {
-        url: format!("http://127.0.0.1:{api}/version"),
-    };
-    spec.start_timeout = Duration::from_secs(8);
-    spec.stop_timeout = Duration::from_secs(4);
-    spec.ports = vec![mixed, api];
-    spec.env = vec![("SKIP_SYSTEM_IPV6_CHECK".into(), "1".into())];
-    let mut sidecar = Sidecar::new(spec);
-    let mut mbps = 0.0;
-    if sidecar.start(&mut |_| {}).is_ok()
-        && crate::delay::measure_delay(api, "WARP", "http://www.gstatic.com/generate_204", 4000)
-            .is_ok()
-    {
-        let total: f64 = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..SPEED_STREAMS)
-                .map(|_| {
-                    let port = mixed;
-                    scope.spawn(move || curl_speed(port))
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).sum()
-        });
-        mbps = total * 8.0 / 1e6;
-    }
-    sidecar.stop(&mut |_| {});
-    mbps
-}
-
-/// Probe every candidate endpoint for one protocol in parallel workers, then
-/// throughput-rank the fastest few. Mirrors the Go client's scan: the pools
-/// are the Go `poolsV4` / MASQUE ranges, latency probes pick the top 4, and a
-/// 4-stream download ranks those by steady-state throughput. Working endpoints
-/// are written to `warp-endpoints.json` (version 2).
+/// Select WARP endpoints by testing candidate tunnel connectivity. This is
+/// retained only as the WARP endpoint-selection exception; it performs no
+/// separate speed test. Working endpoints are written to the local cache.
 pub fn scan_endpoints(
     acct: &WarpAccount,
     proto: WarpProto,
@@ -831,39 +674,18 @@ pub fn scan_endpoints(
     let mut ok: Vec<(String, u64)> = results.lock().map(|g| g.clone()).unwrap_or_default();
     ok.sort_by_key(|(_, ms)| *ms);
 
-    // Phase 2: throughput ranking of the top latency candidates.
-    let probe_dir = work_dir.join("warp-speed");
-    let _ = std::fs::create_dir_all(&probe_dir);
-    let top: Vec<(String, u64)> = ok.iter().take(SPEED_PROBE_TOP).cloned().collect();
-    let mut measured: Vec<(String, u64, f64)> = Vec::new();
-    for (ep, ms) in &top {
-        let mbps = measure_endpoint_speed(acct, proto, family, ep, mtu, mihomo_bin, &probe_dir);
-        log(&format!("scan: {ep} 吞吐 {mbps:.1} Mbps（延迟 {ms} ms）"));
-        measured.push((ep.clone(), *ms, mbps));
-    }
-
-    // Persist: measured-speed endpoints first (ranked), then other working ones.
-    let mut entries: Vec<EndpointEntry> = measured
+    // The candidate connection scan is the only external endpoint-selection
+    // exception; never run a separate public speed-test/download phase.
+    let mut entries: Vec<EndpointEntry> = ok
         .iter()
-        .map(|(ep, ms, mbps)| EndpointEntry {
+        .map(|(ep, ms)| EndpointEntry {
             proto: proto.key().to_string(),
             family: family.to_string(),
             endpoint: ep.clone(),
             delay_ms: *ms,
-            speed_mbps: *mbps,
+            speed_mbps: 0.0,
         })
         .collect();
-    for (ep, ms) in &ok {
-        if !entries.iter().any(|e| &e.endpoint == ep) {
-            entries.push(EndpointEntry {
-                proto: proto.key().to_string(),
-                family: family.to_string(),
-                endpoint: ep.clone(),
-                delay_ms: *ms,
-                speed_mbps: 0.0,
-            });
-        }
-    }
     entries.sort_by(|a, b| {
         if entry_better(a, b) {
             std::cmp::Ordering::Less
@@ -933,24 +755,10 @@ pub fn with_temp_warp<T>(
                 }
             };
             let mixed = svc.socks_addr.port();
-            let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
             log(&format!(
-                "temporary X-Core WARP underlay via {ep} ({})",
+                "temporary X-Core WARP underlay via {ep} ({}); validating via requested data request",
                 proto.name()
             ));
-            if api == 0
-                || crate::delay::measure_delay(
-                    api,
-                    "WARP",
-                    "http://www.gstatic.com/generate_204",
-                    6000,
-                )
-                .is_err()
-            {
-                svc.stop();
-                last_err = format!("underlay {ep} health failed");
-                continue;
-            }
             let res = f(mixed);
             svc.stop();
             match res {
@@ -992,14 +800,10 @@ pub fn with_temp_warp<T>(
             last_err = e;
             continue;
         }
-        log(&format!("temporary WARP underlay via {ep} ({})", proto.name()));
-        if crate::delay::measure_delay(api, "WARP", "http://www.gstatic.com/generate_204", 6000)
-            .is_err()
-        {
-            sidecar.stop(&mut |_| {});
-            last_err = format!("underlay {ep} health failed");
-            continue;
-        }
+        log(&format!(
+            "temporary WARP underlay via {ep} ({}); validating via requested data request",
+            proto.name()
+        ));
         let res = f(mixed);
         sidecar.stop(&mut |_| {});
         match res {
@@ -1052,167 +856,9 @@ mod tests {
         assert_eq!(uniq.len(), list.len());
     }
 
-    #[test]
-    #[ignore]
-    fn live_xcore_temp_warp_and_speed_without_mihomo() {
-        let missing = Path::new(r"D:\work\xhwarp\__no_mihomo__\mihomo.exe");
-        let work = std::env::temp_dir().join(format!("xehn-m1-live-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        let mut logs = Vec::new();
-        let code = with_temp_warp(
-            WarpProto::Wg,
-            "v4",
-            missing,
-            &work,
-            &mut |m| logs.push(m.to_string()),
-            |port| {
-                let out = std::process::Command::new("curl.exe")
-                    .args([
-                        "-sS",
-                        "-m",
-                        "10",
-                        "-x",
-                        &format!("http://127.0.0.1:{port}"),
-                        "-o",
-                        "NUL",
-                        "-w",
-                        "%{http_code}",
-                        "http://www.gstatic.com/generate_204",
-                    ])
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-            },
-        )
-        .expect("with_temp_warp via xcore must work without mihomo.exe");
-        eprintln!("with_temp_warp logs: {logs:?}, gstatic={code}");
-        assert_eq!(code, "204");
 
-        let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
-        let cands = ranked_candidates(WarpProto::Wg, "v4", "");
-        let mbps = measure_endpoint_speed(&acct, WarpProto::Wg, "v4", &cands[0], 1280, missing, &work);
-        eprintln!("measure_endpoint_speed({}) = {mbps:.1} Mbps", cands[0]);
-        assert!(mbps > 1.0, "expected >1 Mbps over xcore WG, got {mbps}");
-        let _ = std::fs::remove_dir_all(&work);
-    }
 
-    #[test]
-    #[ignore]
-    fn live_masque_h3_4443_throughput_check() {
-        let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
-        for ep in ["162.159.198.2:4443", "162.159.198.1:8443"] {
-            let yaml = warpconf::render_warp_config(&acct, WarpProto::Masque, ep, "v4", 1280, 0, 0)
-                .expect("render");
-            let mut svc = xcore::xcore::service::XcoreService::start_isolated(&yaml, 0).expect("svc");
-            let mixed = svc.socks_addr.port();
-            let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-            let d = crate::delay::measure_delay(api, "WARP", "http://www.gstatic.com/generate_204", 15_000);
-            let speed = if d.is_ok() {
-                let out = std::process::Command::new("curl.exe")
-                    .args([
-                        "-sS", "-L", "--http1.1", "-m", "10",
-                        "-H", "Referer: https://speed.cloudflare.com",
-                        "-x", &format!("http://127.0.0.1:{mixed}"),
-                        "-o", "NUL", "-w", "%{http_code} %{speed_download}",
-                        "https://speed.cloudflare.com/__down?bytes=5000000",
-                    ])
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default();
-                out
-            } else {
-                String::new()
-            };
-            eprintln!("XCORE_MASQUE_H3 ep={ep} delay={d:?} speed=[{speed}]");
-            svc.stop();
-        }
-    }
 
-    #[test]
-    #[ignore]
-    fn live_all_six_warp_protocols_on_xcore() {
-        let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
-        let protos = [
-            WarpProto::Wg,
-            WarpProto::Awg,
-            WarpProto::Gool,
-            WarpProto::Masque,
-            WarpProto::MasqueH2,
-            WarpProto::MasqueMm,
-        ];
-        for proto in protos {
-            let cands = ranked_candidates(proto, "v4", "");
-            let limit = if proto.is_masque() { 6 } else { 2 };
-            let mut ep_ok = false;
-            for ep in cands.iter().take(limit) {
-                let yaml = match warpconf::render_warp_config(&acct, proto, ep, "v4", 1280, 0, 0) {
-                    Ok(y) => y,
-                    Err(e) => {
-                        eprintln!("PROTO={} ep={} render_err={e}", proto.key(), ep);
-                        continue;
-                    }
-                };
-                let mut svc = match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("PROTO={} ep={} start_err={e}", proto.key(), ep);
-                        continue;
-                    }
-                };
-                let mixed = svc.socks_addr.port();
-                let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-                let t0 = Instant::now();
-                let d = crate::delay::measure_delay(
-                    api,
-                    "WARP",
-                    "http://www.gstatic.com/generate_204",
-                    20_000,
-                );
-                match d {
-                    Ok(ms) => {
-                        let out = std::process::Command::new("curl.exe")
-                            .args([
-                                "-sS",
-                                "-m",
-                                "10",
-                                "-x",
-                                &format!("http://127.0.0.1:{mixed}"),
-                                "-o",
-                                "NUL",
-                                "-w",
-                                "%{http_code} %{time_total}",
-                                "https://www.cloudflare.com/cdn-cgi/trace",
-                            ])
-                            .output()
-                            .ok();
-                        let trace_stat = out
-                            .as_ref()
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                            .unwrap_or_default();
-                        let speed = curl_speed(mixed) * 8.0 / 1e6;
-                        eprintln!(
-                            "PROTO={} ep={} OK delay={}ms total={}ms cf_https=[{}] 1stream={:.1}Mbps",
-                            proto.key(),
-                            ep,
-                            ms,
-                            t0.elapsed().as_millis(),
-                            trace_stat,
-                            speed
-                        );
-                        ep_ok = true;
-                        svc.stop();
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!("PROTO={} ep={} FAIL delay_err={e} ({}ms)", proto.key(), ep, t0.elapsed().as_millis());
-                        svc.stop();
-                    }
-                }
-            }
-            if !ep_ok {
-                eprintln!("PROTO={} ALL_FAILED", proto.key());
-            }
-        }
-    }
+
+
 }

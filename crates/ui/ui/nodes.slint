@@ -205,7 +205,6 @@ export component NodesPage inherits Rectangle {
     callback submgr-import();
     callback submgr-delete(id: string);
     callback sub-refresh-requested();
-    callback sub-delay-requested();
 
     // Demo subscription rows: source a = 我的机场 (JP家宽01..03), b = 备用订阅.
     // Visibility combines the active source, region chip and quick filters.
@@ -242,9 +241,7 @@ export component NodesPage inherits Rectangle {
     property <length> tools-right: root.width - 26px - (root.sub-mode ? 42px : 0px);
     property <length> btn-refresh-x: root.tools-right - 34px;
     property <length> btn-sort-x: root.btn-refresh-x - 8px - 34px;
-    property <length> test-btn-w: Tr.en ? 104px : 62px;
-    property <length> btn-test-x: root.btn-sort-x - 8px - root.test-btn-w;
-    property <length> search-x: root.btn-test-x - 8px - 300px;
+    property <length> search-x: root.btn-sort-x - 8px - 300px;
     property <bool> show-search: root.search-x > 190px;
     property <length> mode-pill-x: Tr.en ? 88px : 64px;
     property <length> mode-pill-w: root.sub-mode ? (Tr.en ? 156px : 104px) : (Tr.en ? 120px : 116px);
@@ -317,7 +314,7 @@ export component NodesPage inherits Rectangle {
         }
     }
 
-    // Head tools, right to left: refresh, sort, 测速, search, (+ in sub mode)
+    // Head tools, right to left: refresh, sort, search, (+ in sub mode)
     Rectangle {
         x: root.btn-refresh-x; y: 36px; width: 34px; height: 34px;
         border-radius: 6px;
@@ -333,22 +330,6 @@ export component NodesPage inherits Rectangle {
         border-width: 1px; border-color: Theme.line;
         Icon { x: 8px; y: 8px; width: 18px; height: 18px; kind: "list"; tint: Theme.dim; sw: 1.7px; }
         TouchArea { mouse-cursor: pointer; clicked => { root.sort-name = !root.sort-name; } }
-    }
-    Rectangle {
-        x: root.btn-test-x; y: 36px; width: root.test-btn-w; height: 34px;
-        border-radius: 6px;
-        background: Theme.card;
-        border-width: 1px; border-color: Theme.line;
-        HorizontalLayout {
-            width: 100%;
-            y: (parent.height - 16px) / 2;
-            height: 16px;
-            alignment: center;
-            spacing: 5px;
-            Icon { width: 12px; height: 12px; kind: "bolt"; tint: Theme.text; }
-            Text { text: Tr.pick(Tr.en, "测速", "Test Speed"); color: Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
-        }
-        TouchArea { mouse-cursor: pointer; clicked => { if (root.sub-mode) { root.sub-delay-requested(); } } }
     }
     if root.show-search : Rectangle {
         x: root.search-x; y: 36px; width: 300px; height: 34px;

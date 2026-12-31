@@ -28,7 +28,6 @@ export component VpnPicker inherits Rectangle {
 
     callback picked(id: string);
     callback refresh();
-    callback delay-test();
 
     background: Theme.card;
     border-radius: Theme.radius-panel;
@@ -57,14 +56,6 @@ export component VpnPicker inherits Rectangle {
     }
     // Psiphon has a built-in region table refreshed automatically after a
     // successful connection: no manual refresh or latency buttons (Go layout).
-    if root.mode == "openvpn" : Rectangle {
-        x: root.width - 16px - 96px - 8px - 82px; y: 10px;
-        width: 82px; height: 26px;
-        border-radius: Theme.radius-ctrl;
-        background: delay-ta.has-hover ? Theme.accent.with-alpha(0.14) : Theme.accent-soft;
-        Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "延迟测试", "Latency Test"); color: Theme.accent; font-size: Theme.f-label; horizontal-alignment: center; vertical-alignment: center; }
-        delay-ta := TouchArea { mouse-cursor: pointer; clicked => { if (!root.busy) { root.delay-test(); } } }
-    }
     if root.mode == "openvpn" : Rectangle {
         x: root.width - 16px - 96px; y: 10px;
         width: 96px; height: 26px;

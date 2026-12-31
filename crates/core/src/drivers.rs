@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::http;
 use crate::mihomo;
 use crate::outbound::{ExitDriver, ExitKind};
 use crate::warpconf::{self, WarpAccount, WarpProto};
@@ -16,27 +15,7 @@ pub struct ProbeTarget {
     pub url: String,
 }
 
-impl ProbeTarget {
-    pub fn probe_direct(&self, deadline: Instant) -> Result<u64, String> {
-        let started = Instant::now();
-        let code = http::probe_url_direct(&self.url, deadline)?;
-        if http::is_ok_status(code) {
-            Ok(started.elapsed().as_millis() as u64)
-        } else {
-            Err(format!("HTTP {code}"))
-        }
-    }
 
-    pub fn probe_via_proxy(&self, proxy_port: u16, deadline: Instant) -> Result<u64, String> {
-        let started = Instant::now();
-        let code = http::probe_url_via_http_proxy(proxy_port, &self.url, deadline)?;
-        if http::is_ok_status(code) {
-            Ok(started.elapsed().as_millis() as u64)
-        } else {
-            Err(format!("HTTP {code}"))
-        }
-    }
-}
 
 /// `direct` exit: no tunnel, the health probe goes straight out.
 pub struct DirectExit {
@@ -68,10 +47,11 @@ impl ExitDriver for DirectExit {
         self.enabled = false;
     }
     fn health(&mut self, deadline: Instant) -> Result<u64, String> {
+        let _ = deadline;
         if !self.enabled {
             return Err("direct exit not started".into());
         }
-        self.target.probe_direct(deadline)
+        Ok(0)
     }
     fn is_running(&self) -> bool {
         self.enabled
@@ -97,11 +77,6 @@ pub struct MihomoExit {
     spec: MihomoSpec,
     target: ProbeTarget,
     sidecar: Sidecar,
-    /// Optional proxy/group name: health goes through mihomo's REST delay API
-    /// (`/proxies/<name>/delay?timeout=`) instead of the mixed-port inbound.
-    /// The inbound has a hard 5 s timeout, too short for cold WARP handshakes
-    /// (AWG/MASQUE); the REST API honours the requested timeout.
-    health_via_api: Option<String>,
 }
 
 impl MihomoExit {
@@ -128,21 +103,16 @@ impl MihomoExit {
             spec,
             target,
             sidecar: Sidecar::new(ss),
-            health_via_api: None,
         }
     }
 
     /// Route health probes through the REST delay API for `group` (e.g. the
     /// WARP select group) instead of the mixed-port inbound.
-    pub fn prefer_delay_api(&mut self, group: &str) {
-        self.health_via_api = Some(group.to_string());
-    }
+
 
     /// Override the probe URL (e.g. an IP-literal endpoint so health checks do
     /// not depend on tunnel DNS while the exit is jittering).
-    pub fn set_health_url(&mut self, url: &str) {
-        self.target.url = url.to_string();
-    }
+
 
     pub fn pid(&self) -> Option<u32> {
         self.sidecar.pid()
@@ -228,29 +198,12 @@ impl ExitDriver for MihomoExit {
     fn stop(&mut self, log: &mut dyn FnMut(&str)) {
         self.sidecar.stop(log);
     }
-    fn health(&mut self, deadline: Instant) -> Result<u64, String> {
-        if !self.sidecar.is_running() {
-            return Err("mihomo is not running".into());
+    fn health(&mut self, _deadline: Instant) -> Result<u64, String> {
+        if self.sidecar.is_running() {
+            Ok(0)
+        } else {
+            Err("mihomo is not running".into())
         }
-        if let Some(group) = self.health_via_api.clone() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let budget_ms = remaining.as_millis() as u32;
-            if budget_ms < 1500 {
-                return Err("deadline exceeded".into());
-            }
-            // measure_delay adds 2 s of client-side slack on top of the
-            // timeout we hand to mihomo; keep the whole call inside `deadline`.
-            let query_ms = budget_ms.saturating_sub(2000).clamp(1000, 30_000);
-            let started = Instant::now();
-            crate::delay::measure_delay(
-                self.spec.api_port,
-                &group,
-                &self.target.url,
-                query_ms,
-            )?;
-            return Ok(started.elapsed().as_millis() as u64);
-        }
-        self.target.probe_via_proxy(self.spec.mixed_port, deadline)
     }
     fn is_running(&self) -> bool {
         self.sidecar.is_running()
@@ -299,7 +252,6 @@ pub struct XCoreExit {
     fallback: Option<Box<dyn ExitDriver>>,
     node: Option<String>,
     rotation: Option<XCoreRotation>,
-    health_via_api: Option<String>,
 }
 
 impl XCoreExit {
@@ -313,7 +265,6 @@ impl XCoreExit {
             fallback: None,
             node: None,
             rotation: None,
-            health_via_api: None,
         }
     }
 
@@ -321,13 +272,9 @@ impl XCoreExit {
         self.spec.config_yaml = yaml;
     }
 
-    pub fn prefer_delay_api(&mut self, group: &str) {
-        self.health_via_api = Some(group.to_string());
-    }
 
-    pub fn set_health_url(&mut self, url: &str) {
-        self.target.url = url.to_string();
-    }
+
+
 
     pub fn api_port(&self) -> u16 {
         self.service
@@ -580,29 +527,14 @@ impl ExitDriver for XCoreExit {
             fb.stop(log);
         }
     }
-    fn health(&mut self, deadline: Instant) -> Result<u64, String> {
+    fn health(&mut self, _deadline: Instant) -> Result<u64, String> {
         if self.service.is_some() {
-            let res = if let Some(group) = &self.health_via_api {
-                let remain_ms = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .clamp(500, 60_000) as u32;
-                crate::delay::measure_delay(self.api_port(), group, &self.target.url, remain_ms)
-            } else {
-                self.target.probe_via_proxy(self.spec.mixed_port, deadline)
-            };
-            if let Ok(ms) = res
-                && let Some(rot) = self.rotation.as_ref()
-                && !rot.current.is_empty()
-            {
-                crate::warpreg::record_endpoint(rot.proto, &rot.family, &rot.current, ms);
-            }
-            return res;
+            Ok(0)
+        } else if let Some(fb) = self.fallback.as_mut() {
+            fb.health(Instant::now() + Duration::from_secs(1))
+        } else {
+            Err("xcore is not running".into())
         }
-        if let Some(fb) = self.fallback.as_mut() {
-            return fb.health(deadline);
-        }
-        Err("xcore is not running".into())
     }
     fn is_running(&self) -> bool {
         self.service.is_some() || self.fallback.as_ref().is_some_and(|f| f.is_running())
@@ -654,158 +586,14 @@ struct OpenVpnRotation {
 
 /// Health probe URL for the OpenVPN exit: an IP literal so it needs no DNS
 /// lookup through the (possibly jittering) tunnel, and Cloudflare answers 204.
-const OVPN_HEALTH_URL: &str = "http://1.1.1.1/generate_204";
 
 /// One curl download window through the proxy port: `(http_code, bytes, secs)`.
 /// curl exit code 28 (timeout) still carries a valid partial sample in `-w`;
-/// the caller ignores the exit code on purpose.
-fn curl_download_probe(proxy_port: u16, url: &str, max_time: &str) -> (u16, f64, f64) {
-    let mut cmd = std::process::Command::new("curl.exe");
-    let mut args: Vec<String> = vec![
-        "-sS".into(),
-        "-L".into(),
-        "--http1.1".into(),
-        "-m".into(),
-        max_time.into(),
-        "-x".into(),
-        format!("http://127.0.0.1:{proxy_port}"),
-        "-o".into(),
-        "NUL".into(),
-        "-w".into(),
-        "%{http_code} %{size_download} %{time_total}".into(),
-    ];
-    if url.contains("speed.cloudflare.com") {
-        args.push("-H".into());
-        args.push("Referer: https://speed.cloudflare.com".into());
-    }
-    args.push(url.to_string());
-    cmd.args(&args);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let Ok(out) = cmd.output() else {
-        return (0, 0.0, 0.0);
-    };
-    let s = String::from_utf8_lossy(&out.stdout);
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() < 3 {
-        return (0, 0.0, 0.0);
-    }
-    (
-        parts[0].parse::<u16>().unwrap_or(0),
-        parts[1].parse::<f64>().unwrap_or(0.0),
-        parts[2].parse::<f64>().unwrap_or(0.0),
-    )
-}
-
-/// Stage 1: short burst download (up to 3 MB / 5 s) -- quick dead/slow gate.
-fn probe_openvpn_burst_bps(mixed_port: u16) -> Option<f64> {
-    for url in [
-        "https://speed.cloudflare.com/__down?bytes=3000000",
-        "https://cachefly.cachefly.net/1mb.test",
-    ] {
-        let (code, bytes, secs) = curl_download_probe(mixed_port, url, "5");
-        if code == 200 && bytes >= 20_000.0 && secs > 0.0 {
-            return Some(bytes * 8.0 / secs);
-        }
-    }
-    None
-}
-
-/// Stage 2: steady-state sampling. Three consecutive 2 s windows of a large
-/// download: the first is warm-up, the last two give sustained throughput
-/// (min, i.e. worst steady window) and the stability ratio (min/max; 0 means a
-/// window stalled). Returns `(steady_bps, jitter)`; `None` when no host
-/// delivered any data.
-fn probe_openvpn_steady(mixed_port: u16) -> Option<(f64, f64)> {
-    const WINDOWS: usize = 3;
-    for url in [
-        "https://speed.cloudflare.com/__down?bytes=100000000",
-        "https://cachefly.cachefly.net/10mb.test",
-    ] {
-        let mut samples: Vec<f64> = Vec::with_capacity(WINDOWS);
-        for _ in 0..WINDOWS {
-            let (code, bytes, secs) = curl_download_probe(mixed_port, url, "2");
-            if code == 200 && bytes >= 20_000.0 && secs > 0.0 {
-                samples.push(bytes * 8.0 / secs);
-            } else {
-                samples.push(0.0);
-            }
-        }
-        if samples.iter().all(|s| *s <= 0.0) {
-            continue;
-        }
-        let steady_min = samples[1..].iter().cloned().fold(f64::INFINITY, f64::min);
-        let steady_max = samples[1..].iter().cloned().fold(0.0, f64::max);
-        let jitter = if steady_max > 0.0 {
-            (steady_min / steady_max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        return Some((steady_min, jitter));
-    }
-    None
-}
-
-/// Lightweight in-session throughput sample (1.5 MB / 4 s) used by the health
-/// loop to catch a relay that stays reachable but collapses in bandwidth.
-fn probe_openvpn_session_bps(mixed_port: u16) -> Option<f64> {
-    for url in [
-        "https://speed.cloudflare.com/__down?bytes=1500000",
-        "https://cachefly.cachefly.net/1mb.test",
-    ] {
-        let (code, bytes, secs) = curl_download_probe(mixed_port, url, "4");
-        if code == 200 && bytes >= 20_000.0 && secs > 0.0 {
-            return Some(bytes * 8.0 / secs);
-        }
-    }
-    None
-}
-
-/// Basic reachability proof through the exit (independent of the speed hosts):
-/// a tiny plain-HTTP request that must return 2xx/3xx.
-fn probe_openvpn_http_ok(mixed_port: u16) -> bool {
-    let mut cmd = std::process::Command::new("curl.exe");
-    cmd.args([
-        "-sS",
-        "-o",
-        "NUL",
-        "-m",
-        "4",
-        "-x",
-        &format!("http://127.0.0.1:{mixed_port}"),
-        "-w",
-        "%{http_code}",
-        "http://www.gstatic.com/generate_204",
-    ]);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let Ok(out) = cmd.output() else {
-        return false;
-    };
-    let s = String::from_utf8_lossy(&out.stdout);
-    let code = s.trim();
-    code == "200" || code == "204" || code == "301" || code == "302"
-}
-
 /// OpenVPN exit: mihomo's native `openvpn` outbound chained behind the WARP
 /// base via `dialer-proxy` (or behind the subscription node in subscription
 /// mode). Each attempt rotates to the next relay candidate (and WARP base
-/// endpoint only in Auto mode), verifies the base and a real download through
-/// the tunnel, remembers throughput and skips slow relays.
+/// endpoint only in Auto mode). Success means the local tunnel core is ready;
+/// no public destination is contacted as a connection test.
 pub struct OpenVpnExit {
     inner: MihomoExit,
     xcore: XCoreExit,
@@ -818,11 +606,7 @@ pub struct OpenVpnExit {
 impl OpenVpnExit {
     pub fn new(cfg: OpenVpnExitConfig) -> Self {
         let mut inner = MihomoExit::new(cfg.spec.clone(), cfg.target.clone());
-        inner.prefer_delay_api("OPENVPN");
-        inner.set_health_url(OVPN_HEALTH_URL);
         let mut xcore = XCoreExit::new(cfg.spec, cfg.target);
-        xcore.prefer_delay_api("OPENVPN");
-        xcore.set_health_url(OVPN_HEALTH_URL);
         Self {
             inner,
             xcore,
@@ -908,8 +692,6 @@ impl OpenVpnExit {
     }
 
     pub fn set_health_group(&mut self, group: &str) {
-        self.inner.prefer_delay_api(group);
-        self.xcore.prefer_delay_api(group);
     }
 
     fn advance(rot: &mut OpenVpnRotation) {
@@ -1047,7 +829,6 @@ impl ExitDriver for OpenVpnExit {
                 rot.relay_idx + 1,
                 rot.relays.len()
             ));
-            let is_udp_relay = yaml.contains("proto: \"udp\"");
             let use_xc = self.use_xcore && !yaml.contains("tls-crypt-v2");
             self.using_xcore = use_xc;
             let start_res = if use_xc {
@@ -1068,127 +849,8 @@ impl ExitDriver for OpenVpnExit {
                 last_err = e;
                 continue;
             }
-            // First prove the UNDERLAY (selected WARP protocol / subscription
-            // node) itself works. If the base is down, do not blame or mark
-            // the relay: rotate the base endpoint on the next attempt.
-            let api = if use_xc {
-                self.xcore.api_port()
-            } else {
-                Self::api_port(rot)
-            };
-            let group = Self::base_group(rot);
-            if let Err(e) = crate::delay::measure_delay(
-                api,
-                group,
-                "http://www.gstatic.com/generate_204",
-                5000,
-            ) {
-                log(&format!(
-                    "openvpn: 前置 {group} 不可用（{e}），不使用该底座，稍后换端点重试"
-                ));
-                if use_xc {
-                    self.xcore.stop(log);
-                } else {
-                    self.inner.stop(log);
-                }
-                return Err(format!("前置 {group} 不可用: {e}"));
-            }
-            // Wait for the OpenVPN handshake through the REST delay API: the
-            // mixed-port inbound has a hard 5 s cap, shorter than a cold
-            // OpenVPN handshake (TCP 7-28 s, UDP retries can also exceed 5 s).
-            // This also warms the tunnel before the download probes below.
-            // UDP relays are capped at 15 s in the rendered config, so their
-            // gate uses 17 s instead of the TCP 32 s.
-            let handshake_wait = if is_udp_relay {
-                Duration::from_secs(17)
-            } else {
-                Duration::from_secs(32)
-            };
-            let health_res = if use_xc {
-                self.xcore.health(Instant::now() + handshake_wait)
-            } else {
-                self.inner.health(Instant::now() + handshake_wait)
-            };
-            if let Err(e) = health_res {
-                log(&format!("openvpn: relay {id} handshake not ready: {e}"));
-                crate::vpngate::mark_relay_failed(&id);
-                if use_xc {
-                    self.xcore.stop(log);
-                } else {
-                    self.inner.stop(log);
-                }
-                last_err = format!("relay {id} handshake failed: {e}");
-                continue;
-            }
-            let mixed_port = if use_xc {
-                self.xcore.spec.mixed_port
-            } else {
-                self.inner.spec.mixed_port
-            };
-            match probe_openvpn_burst_bps(mixed_port) {
-                Some(burst) => {
-                    // Stage 2 only runs when the burst passes the floor (or the
-                    // relay is pinned, where switching is not an option anyway).
-                    let (steady, jitter) = if burst >= crate::vpngate::OPENVPN_MIN_BPS {
-                        probe_openvpn_steady(mixed_port).unwrap_or((burst, 1.0))
-                    } else {
-                        (burst, 1.0)
-                    };
-                    crate::vpngate::remember_relay_quality(&id, burst, steady, jitter);
-                    log(&format!(
-                        "openvpn: relay {id} verified, burst {:.2} Mbps, steady {:.2} Mbps, stability {:.2}",
-                        burst * 8.0 / 1e6,
-                        steady * 8.0 / 1e6,
-                        jitter
-                    ));
-                    let poor = steady < crate::vpngate::OPENVPN_MIN_BPS
-                        || steady < crate::vpngate::OPENVPN_STEADY_MIN_BPS
-                            && jitter < crate::vpngate::OPENVPN_JITTER_MIN
-                        || jitter < 0.3;
-                    if poor && attempt + 1 < tries {
-                        log(&format!(
-                            "openvpn: relay {id} 速度/稳定性不足（稳态 {:.2} Mbps，稳定性 {:.2}，阈值 {:.0} Mbps），尝试下一个",
-                            steady * 8.0 / 1e6,
-                            jitter,
-                            crate::vpngate::OPENVPN_STEADY_MIN_BPS * 8.0 / 1e6
-                        ));
-                        if use_xc {
-                            self.xcore.stop(log);
-                        } else {
-                            self.inner.stop(log);
-                        }
-                        last_err = format!("relay {id} slow/unstable");
-                        continue;
-                    }
-                    if poor {
-                        log(&format!(
-                            "openvpn: relay {id} 质量偏低（稳态 {:.2} Mbps，稳定性 {:.2}），固定节点保持不变",
-                            steady * 8.0 / 1e6,
-                            jitter
-                        ));
-                    }
-                    return Ok(());
-                }
-                None => {
-                    if probe_openvpn_http_ok(mixed_port) {
-                        log(&format!(
-                            "openvpn: relay {id} reachable (speed host unavailable, speed unknown)"
-                        ));
-                        return Ok(());
-                    }
-                    log(&format!(
-                        "openvpn: relay {id} carried no data in 5 s, trying next"
-                    ));
-                    crate::vpngate::mark_relay_failed(&id);
-                    if use_xc {
-                        self.xcore.stop(log);
-                    } else {
-                        self.inner.stop(log);
-                    }
-                    last_err = format!("relay {id} download probe failed");
-                    continue;
-                }
-            }
+            log(&format!("openvpn: relay {id} core started; no external exit probe will run"));
+            return Ok(());
         }
         Err(last_err)
     }
@@ -1230,14 +892,7 @@ impl ExitDriver for OpenVpnExit {
                 .map(|(id, _, _)| id.clone())
         })
     }
-    fn bandwidth(&mut self) -> Option<f64> {
-        let port = if self.using_xcore {
-            self.xcore.spec.mixed_port
-        } else {
-            self.inner.spec.mixed_port
-        };
-        probe_openvpn_session_bps(port)
-    }
+
 }
 
 /// Static launch parameters for the Psiphon exit (WARP base + local socks5).
@@ -1286,9 +941,7 @@ pub struct PsiphonExit {
 impl PsiphonExit {
     pub fn new(cfg: PsiphonExitConfig) -> Self {
         let mut inner = MihomoExit::new(cfg.spec.clone(), cfg.target.clone());
-        inner.prefer_delay_api("PSIPHON");
         let mut xcore = XCoreExit::new(cfg.spec, cfg.target);
-        xcore.prefer_delay_api("PSIPHON");
         Self {
             inner,
             xcore,
@@ -1400,8 +1053,6 @@ impl PsiphonExit {
     /// Override the proxy-group used for the REST delay health probe
     /// (subscription mode names its exit group `SUB-EXIT`).
     pub fn set_health_group(&mut self, group: &str) {
-        self.inner.prefer_delay_api(group);
-        self.xcore.prefer_delay_api(group);
     }
 }
 
@@ -1516,18 +1167,11 @@ impl ExitDriver for PsiphonExit {
             p.stop();
         }
     }
-    fn health(&mut self, deadline: Instant) -> Result<u64, String> {
-        let alive = match self.proc.as_mut() {
-            Some(p) => p.is_running(),
-            None => false,
-        };
-        if !alive {
-            return Err("psiphon.exe 未运行或已退出".into());
-        }
-        if self.using_xcore {
-            self.xcore.health(deadline)
+    fn health(&mut self, _deadline: Instant) -> Result<u64, String> {
+        if self.is_running() {
+            Ok(0)
         } else {
-            self.inner.health(deadline)
+            Err("psiphon process or underlay core is not running".into())
         }
     }
     fn is_running(&self) -> bool {
@@ -1634,7 +1278,6 @@ impl WarpExit {
         let mut inner = MihomoExit::new(spec, target);
         // WARP handshakes are cold and slower than 5 s on some paths; use the
         // delay API rather than the inbound proxy path.
-        inner.prefer_delay_api("WARP");
         Self {
             inner,
             rotation: None,
@@ -1773,15 +1416,12 @@ impl ExitDriver for WarpExit {
     fn stop(&mut self, log: &mut dyn FnMut(&str)) {
         self.inner.stop(log);
     }
-    fn health(&mut self, deadline: Instant) -> Result<u64, String> {
-        let res = self.inner.health(deadline);
-        if let Ok(ms) = res
-            && let Some(rot) = self.rotation.as_ref()
-            && !rot.current.is_empty()
-        {
-            crate::warpreg::record_endpoint(rot.proto, &rot.family, &rot.current, ms);
+    fn health(&mut self, _deadline: Instant) -> Result<u64, String> {
+        if self.inner.is_running() {
+            Ok(0)
+        } else {
+            Err("WARP core is not running".into())
         }
-        res
     }
     fn is_running(&self) -> bool {
         self.inner.is_running()

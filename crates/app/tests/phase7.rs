@@ -119,7 +119,7 @@ fn warp_failure_falls_back_to_legacy_exit() {
     let cfg = xehnext_core::EngineConfig {
         mixed_port: mixed,
         api_port: api,
-        probe_url: "http://example.com/".into(),
+        probe_url: String::new(),
         gogc: None,
         gomemlimit: Some("64MiB".into()),
         core_dir: Some(core_dir),

@@ -453,12 +453,7 @@ pub fn fetch_nodes(proxy_port: Option<u16>) -> Result<Vec<VpnGateNode>, String> 
 // Real OpenVPN handshake latency probe (Go `RunOpenVPNProbe` batch mode)
 // ---------------------------------------------------------------------------
 
-pub const OVPN_PROBE_GROUP: &str = "OPENVPN-PROBE";
-const OVPN_BATCH_MAX: usize = 90;
-const OVPN_BATCH_TIMEOUT_MS: u32 = 10_000;
 const OVPN_BATCH_HANDSHAKE_TO: u32 = 25;
-const OVPN_BATCH_WARMUP_MS: u32 = 5_000;
-const OVPN_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
 
 #[derive(Default)]
 struct OvpnProfile {
@@ -1247,24 +1242,9 @@ pub fn merge_cache_nodes(updated: &[VpnGateNode]) {
 }
 
 // ---------------------------------------------------------------------------
-// Relay memory: measured throughput + failure memory (Go openvpnMinBps /
-// vpnGateSpeeds / markVPNGateFailed)
+// Relay memory: actual local connection failures only.
 // ---------------------------------------------------------------------------
 
-/// Measured throughput floor: relays below this are "slow" and only used when
-/// nothing better is available (Go `openvpnMinBps`).
-pub const OPENVPN_MIN_BPS: f64 = 150.0 * 1024.0;
-/// Sustained-throughput floor for a relay to count as "fast & stable" (2.4
-/// Mbps): between MIN and STEADY it is merely usable, below MIN slow/unstable.
-pub const OPENVPN_STEADY_MIN_BPS: f64 = 300.0 * 1024.0;
-/// Sustained-throughput floor while a session is live; dropping below it feeds
-/// the sliding-window degradation detector.
-pub const OPENVPN_SESSION_MIN_BPS: f64 = 180.0 * 1024.0;
-/// Minimum stability ratio (min/max across steady-state windows) for a relay
-/// to count as stable; 1.0 = even throughput, 0 = a window stalled.
-pub const OPENVPN_JITTER_MIN: f64 = 0.4;
-const RELAY_SPEED_TTL_SECS: u64 = 24 * 3600;
-const RELAY_DEGRADED_TTL_SECS: u64 = 6 * 3600;
 const RELAY_FAIL_TTL_SECS: u64 = 10 * 60;
 
 fn now_secs() -> u64 {
@@ -1274,34 +1254,11 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Two-stage quality measurement of one relay: short burst download plus
-/// steady-state 2 s windows. `jitter` is the stability ratio (min/max) of the
-/// steady windows (0 = one window stalled, 1 = perfectly even).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct RelayQuality {
-    #[serde(default)]
-    pub burst_bps: f64,
-    #[serde(default)]
-    pub steady_bps: f64,
-    #[serde(default)]
-    pub jitter: f64,
-    #[serde(default)]
-    pub at: u64,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RelayMemory {
-    /// Legacy burst-speed map kept so older relay-memory files still load.
-    #[serde(default)]
-    speeds: std::collections::HashMap<String, (f64, u64)>,
-    #[serde(default)]
-    quality: std::collections::HashMap<String, RelayQuality>,
+    // Unknown legacy speed/degradation fields are ignored when reading old files.
     #[serde(default)]
     failed: std::collections::HashMap<String, u64>,
-    /// Relays observed degraded mid-session (sliding-window health or low
-    /// sustained bandwidth); deprioritized for `RELAY_DEGRADED_TTL_SECS`.
-    #[serde(default)]
-    degraded: std::collections::HashMap<String, u64>,
 }
 
 static RELAY_MEMORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1316,14 +1273,8 @@ fn load_memory_locked() -> RelayMemory {
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
     let now = now_secs();
-    m.speeds
-        .retain(|_, (_, at)| now.saturating_sub(*at) < RELAY_SPEED_TTL_SECS);
-    m.quality
-        .retain(|_, q| now.saturating_sub(q.at) < RELAY_SPEED_TTL_SECS);
     m.failed
         .retain(|_, at| now.saturating_sub(*at) < RELAY_FAIL_TTL_SECS);
-    m.degraded
-        .retain(|_, at| now.saturating_sub(*at) < RELAY_DEGRADED_TTL_SECS);
     m
 }
 
@@ -1340,48 +1291,6 @@ fn save_memory_locked(m: &RelayMemory) {
     }
 }
 
-/// Record a measured download speed (bytes/sec) for an OpenVPN relay (legacy
-/// single-stage entry point; equivalent to a burst-only quality record).
-pub fn remember_relay_speed(id: &str, bps: f64) {
-    remember_relay_quality(id, bps, bps, 1.0);
-}
-
-/// Record the two-stage measurement (burst + steady-state windows + stability)
-/// for an OpenVPN relay. A fresh measurement clears any prior degradation mark.
-pub fn remember_relay_quality(id: &str, burst_bps: f64, steady_bps: f64, jitter: f64) {
-    if id.is_empty() || burst_bps <= 0.0 || steady_bps < 0.0 {
-        return;
-    }
-    let _g = RELAY_MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut m = load_memory_locked();
-    let now = now_secs();
-    let jitter = jitter.clamp(0.0, 1.0);
-    m.quality.insert(
-        id.to_string(),
-        RelayQuality {
-            burst_bps,
-            steady_bps,
-            jitter,
-            at: now,
-        },
-    );
-    m.speeds.insert(id.to_string(), (burst_bps.max(steady_bps), now));
-    m.degraded.remove(id);
-    save_memory_locked(&m);
-}
-
-/// Mark a relay as degraded mid-session (flaky or collapsed throughput). Auto
-/// mode deprioritizes it for 6 hours; pinned nodes are never switched.
-pub fn mark_relay_degraded(id: &str) {
-    if id.is_empty() {
-        return;
-    }
-    let _g = RELAY_MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut m = load_memory_locked();
-    m.degraded.insert(id.to_string(), now_secs());
-    save_memory_locked(&m);
-}
-
 /// Mark a relay as failed (skipped for 10 minutes unless pinned).
 pub fn mark_relay_failed(id: &str) {
     if id.is_empty() {
@@ -1393,41 +1302,12 @@ pub fn mark_relay_failed(id: &str) {
     save_memory_locked(&m);
 }
 
-/// Quality tier used to order Auto-mode relay candidates:
-/// 0 fast+stable, 1 untested, 2 usable but below the steady floor or somewhat
-/// jittery, 3 slow/unstable, 4 recently observed degraded mid-session.
-fn relay_quality_tier(q: Option<&RelayQuality>, legacy_bps: Option<f64>, degraded: bool) -> u8 {
-    if degraded {
-        return 4;
-    }
-    if let Some(q) = q {
-        if q.steady_bps < OPENVPN_MIN_BPS || q.jitter < 0.3 {
-            return 3;
-        }
-        if q.steady_bps < OPENVPN_STEADY_MIN_BPS || q.jitter < 0.5 {
-            return 2;
-        }
-        return 0;
-    }
-    if let Some(bps) = legacy_bps {
-        if bps < OPENVPN_MIN_BPS {
-            return 3;
-        }
-        if bps < OPENVPN_STEADY_MIN_BPS {
-            return 2;
-        }
-        return 0;
-    }
-    1
-}
-
 /// Resolve the ordered OpenVPN relay candidates for a connect. A pinned node
 /// (`ip:port:proto`) goes first when it still exists; a node that vanished
 /// after a refresh is logged and skipped (the user's pin is preserved, Go
 /// behaves the same). Then all usable TCP/UDP relays of `region` (ISO code)
-/// follow ordered by measured quality tier (fast+stable / untested / usable /
-/// unstable / degraded), sustained throughput and the pool's latency order;
-/// relays that failed recently are skipped. Capped at 10.
+/// follow ordered by VPN Gate's published latency and protocol preference;
+/// relays that failed to start recently are skipped. Capped at 10.
 pub fn resolve_exit_candidates(node_id: &str, region: &str) -> Result<Vec<VpnGateNode>, String> {
     resolve_exit_candidates_pref(node_id, region, false)
 }
@@ -1499,34 +1379,25 @@ pub fn resolve_exit_candidates_pref(
         filtered = base;
     }
     let _ = total_base;
-    // Quality tier first (fast+stable > untested > usable > unstable >
-    // degraded), then higher sustained throughput, then pool order (latency).
-    let mut keyed: Vec<(u8, f64, VpnGateNode)> = filtered
-        .into_iter()
-        .map(|n| {
-            let id = n.id();
-            let q = mem.quality.get(&id);
-            let legacy = mem.speeds.get(&id).map(|(b, _)| *b);
-            let tier = relay_quality_tier(q, legacy, mem.degraded.contains_key(&id));
-            let steady = q.map(|q| q.steady_bps).or(legacy).unwrap_or(0.0);
-            (tier, steady, n)
-        })
-        .collect();
+    // Use only VPN Gate's published node latency and protocol preference; no
+    // locally measured exit speed or health score participates in selection.
     let proto_rank = |n: &VpnGateNode| if n.is_tcp() { 0u8 } else { 1u8 };
-    keyed.sort_by(|a, b| {
-        let quality = a
-            .0
-            .cmp(&b.0)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let ping_rank = |n: &VpnGateNode| {
+        if n.ping_ms >= 0 { n.ping_ms } else { i32::MAX }
+    };
+    filtered.sort_by(|a, b| {
         if prefer_tcp {
-            proto_rank(&a.2)
-                .cmp(&proto_rank(&b.2))
-                .then(quality)
+            proto_rank(a)
+                .cmp(&proto_rank(b))
+                .then_with(|| ping_rank(a).cmp(&ping_rank(b)))
         } else {
-            quality.then_with(|| proto_rank(&a.2).cmp(&proto_rank(&b.2)))
+            ping_rank(a)
+                .cmp(&ping_rank(b))
+                .then_with(|| proto_rank(a).cmp(&proto_rank(b)))
         }
     });
-    for (_, _, n) in keyed {
+    let keyed = filtered;
+    for n in keyed {
         if !out.iter().any(|x| x.id() == n.id()) {
             out.push(n);
         }
@@ -1797,278 +1668,11 @@ fn classify_cross(
     }
 }
 
-fn free_probe_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(0)
-}
-
-/// Build a batch OpenVPN probe config by injecting `wave` relays chained behind
-/// `front_name` (`dialer-proxy`) into a pre-rendered front YAML (WARP or subscription).
-fn build_batch_probe_yaml(
-    front_yaml: &str,
-    front_name: &str,
-    wave: &[(String, usize, OvpnProfile)],
-) -> Result<String, String> {
-    let Some(idx) = front_yaml.find("proxy-groups:") else {
-        return Err("front yaml has no proxy-groups".into());
-    };
-    let mut cfg = String::with_capacity(front_yaml.len() + 32 * 1024);
-    let head = front_yaml[..idx]
-        .replace("#WARP", "#FRONT")
-        .replace("#SUB-EXIT", "#FRONT");
-    cfg.push_str(&head);
-    for (pname, _, p) in wave {
-        cfg.push_str(&ovpn_proxy_yaml(pname, p, front_name));
-    }
-    cfg.push_str("proxy-groups:\n");
-    cfg.push_str(&format!(
-        "  - name: FRONT\n    type: select\n    proxies:\n      - {}\n",
-        json_quote(front_name)
-    ));
-    cfg.push_str(&format!(
-        "  - name: {OVPN_PROBE_GROUP}\n    type: select\n    proxies:\n"
-    ));
-    for (pname, _, _) in wave {
-        cfg.push_str(&format!("      - {}\n", json_quote(pname)));
-    }
-    cfg.push_str(&format!("rules:\n  - MATCH,{OVPN_PROBE_GROUP}\n"));
-    Ok(cfg)
-}
-
-fn parse_batch_candidates(nodes: &[VpnGateNode]) -> Vec<(String, usize, OvpnProfile)> {
-    let mut parsed: Vec<(String, usize, OvpnProfile)> = Vec::new();
-    for (i, n) in nodes.iter().enumerate() {
-        if !(n.is_tcp() || n.is_udp()) || n.profile.trim().is_empty() {
-            continue;
-        }
-        let Some(raw) = decode_profile_b64(&n.profile) else {
-            continue;
-        };
-        let Ok(p) = parse_ovpn_profile(&raw) else {
-            continue;
-        };
-        if p.proto != "tcp" && p.proto != "udp" {
-            continue;
-        }
-        let pname = format!("OVPN-P-{i:03}-{}", n.country_short.to_ascii_uppercase());
-        parsed.push((pname, i, p));
-    }
-    parsed
-}
-
-fn run_batch_probe_waves(
-    nodes: &mut [VpnGateNode],
-    parsed: &[(String, usize, OvpnProfile)],
-    mihomo_bin: &std::path::Path,
-    work_dir: &std::path::Path,
-    log: &mut dyn FnMut(&str),
-    mut render_front: impl FnMut(u16, u16) -> Result<(String, String), String>,
-) -> Result<(usize, usize), String> {
-    use crate::sidecar::{ReadyProbe, Sidecar, SidecarSpec};
-    let force_mihomo = std::env::var("XEHN_CORE")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"));
-    let mut ok_total = 0usize;
-    let mut fail_total = 0usize;
-    for wave in parsed.chunks(OVPN_BATCH_MAX) {
-        let wave_has_crypt_v2 = wave.iter().any(|(_, _, p)| !p.tls_crypt_v2.trim().is_empty());
-        let use_xcore = !force_mihomo && !wave_has_crypt_v2;
-        let res = if use_xcore {
-            let (front_yaml, front) = render_front(0, 0)?;
-            let cfg = build_batch_probe_yaml(&front_yaml, &front, wave)?;
-            let mut svc = xcore::xcore::service::XcoreService::start_isolated(&cfg, 0)
-                .map_err(|e| format!("xcore probe start failed: {e}"))?;
-            let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-            if api == 0 {
-                svc.stop();
-                return Err("xcore probe api not bound".into());
-            }
-            let warm =
-                crate::delay::measure_delay(api, &front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS);
-            match &warm {
-                Ok(ms) => log(&format!(
-                    "前置节点 {front} 已就绪（X-Core，{ms} ms），并发测试 {} 个 OpenVPN 节点…",
-                    wave.len()
-                )),
-                Err(e) => {
-                    svc.stop();
-                    return Err(format!("front warmup failed: {e}"));
-                }
-            }
-            let out = crate::delay::group_delay(
-                api,
-                OVPN_PROBE_GROUP,
-                OVPN_PROBE_URL,
-                OVPN_BATCH_TIMEOUT_MS,
-            );
-            svc.stop();
-            out
-        } else {
-            let dir = work_dir.join("vpngate-probe");
-            std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir probe dir: {e}"))?;
-            let mixed = free_probe_port();
-            let api = free_probe_port();
-            if mixed == 0 || api == 0 || mixed == api {
-                return Err("no free probe port".into());
-            }
-            let (front_yaml, front) = render_front(mixed, api)?;
-            let cfg = build_batch_probe_yaml(&front_yaml, &front, wave)?;
-            crate::mihomo::write_config_atomic(&dir, &cfg)?;
-
-            let mut spec = SidecarSpec::new("mihomo-ovpn-probe", mihomo_bin.to_path_buf());
-            spec.args = vec!["-d".into(), dir.to_string_lossy().into_owned()];
-            spec.cwd = Some(dir.clone());
-            spec.log_path = Some(dir.join("mihomo.log"));
-            spec.ready = ReadyProbe::Http {
-                url: format!("http://127.0.0.1:{api}/version"),
-            };
-            spec.start_timeout = Duration::from_secs(8);
-            spec.stop_timeout = Duration::from_secs(4);
-            spec.ports = vec![mixed, api];
-            spec.env = vec![("SKIP_SYSTEM_IPV6_CHECK".into(), "1".into())];
-            let mut sidecar = Sidecar::new(spec);
-            sidecar
-                .start(&mut |_| {})
-                .map_err(|e| format!("probe core start failed: {e}"))?;
-            let warm =
-                crate::delay::measure_delay(api, &front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS);
-            match &warm {
-                Ok(ms) => log(&format!(
-                    "前置节点 {front} 已就绪（{ms} ms），并发测试 {} 个 OpenVPN 节点…",
-                    wave.len()
-                )),
-                Err(e) => {
-                    sidecar.stop(&mut |_| {});
-                    return Err(format!("front warmup failed: {e}"));
-                }
-            }
-            let out = crate::delay::group_delay(
-                api,
-                OVPN_PROBE_GROUP,
-                OVPN_PROBE_URL,
-                OVPN_BATCH_TIMEOUT_MS,
-            );
-            sidecar.stop(&mut |_| {});
-            out
-        };
-        match res {
-            Ok(map) => {
-                for (pname, node_idx, _) in wave {
-                    match map.get(pname) {
-                        Some(ms) if *ms > 0 => {
-                            nodes[*node_idx].latency_ms = *ms;
-                            ok_total += 1;
-                        }
-                        _ => {
-                            nodes[*node_idx].latency_ms = -1;
-                            fail_total += 1;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                log(&format!("批量 OpenVPN 握手测试失败: {e}"));
-                for (_, node_idx, _) in wave {
-                    nodes[*node_idx].latency_ms = -1;
-                    fail_total += 1;
-                }
-            }
-        }
-    }
-    Ok((ok_total, fail_total))
-}
-
-/// Real OpenVPN handshake latency through a WARP front proxy (`dialer-proxy` chained).
-#[allow(clippy::too_many_arguments)]
-pub fn probe_openvpn_batch(
-    nodes: &mut [VpnGateNode],
-    acct: &crate::warpconf::WarpAccount,
-    proto: crate::warpconf::WarpProto,
-    endpoint: &str,
-    family: &str,
-    mtu: i32,
-    mihomo_bin: &std::path::Path,
-    work_dir: &std::path::Path,
-    log: &mut dyn FnMut(&str),
-) -> Result<(usize, usize), String> {
-    for n in nodes.iter_mut() {
-        n.latency_ms = 0;
-    }
-    let parsed = parse_batch_candidates(nodes);
-    if parsed.is_empty() {
-        return Err("所选节点无可用 OpenVPN 配置（禁止直连测速）".into());
-    }
-    let front_name = proto.name().to_string();
-    run_batch_probe_waves(nodes, &parsed, mihomo_bin, work_dir, log, |mixed, api| {
-        let yaml = crate::warpconf::render_warp_config(
-            acct, proto, endpoint, family, mtu, mixed, api,
-        )?;
-        Ok((yaml, front_name.clone()))
-    })
-}
-
-/// Real OpenVPN handshake latency through the active subscription front proxy
-/// (`dialer-proxy` chained). Never touches WARP accounts or direct network.
-pub fn probe_openvpn_batch_with_subscription(
-    nodes: &mut [VpnGateNode],
-    settings: &crate::settings::Settings,
-    mihomo_bin: &std::path::Path,
-    work_dir: &std::path::Path,
-    log: &mut dyn FnMut(&str),
-) -> Result<(usize, usize), String> {
-    for n in nodes.iter_mut() {
-        n.latency_ms = 0;
-    }
-    let parsed = parse_batch_candidates(nodes);
-    if parsed.is_empty() {
-        return Err("所选节点无可用 OpenVPN 配置（禁止直连测速）".into());
-    }
-    run_batch_probe_waves(nodes, &parsed, mihomo_bin, work_dir, log, |mixed, api| {
-        let (yaml, active, _source) =
-            crate::engine::render_subscription_underlay_yaml(settings, mixed, api)?;
-        Ok((yaml, active))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn batch_probe_yaml_chains_relays_behind_subscription_front() {
-        let front_yaml = "mixed-port: 17890\nproxies:\n  - name: \"Sub-JP\"\n    type: vless\n    server: 1.2.3.4\n    port: 443\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [Sub-JP]\nrules:\n  - MATCH,PROXY\n";
-        let prof = OvpnProfile {
-            remote: "9.9.9.9".into(),
-            port: 1194,
-            proto: "tcp".into(),
-            dev: "tun".into(),
-            ca: "CA-PEM".into(),
-            ..Default::default()
-        };
-        let wave = vec![("OVPN-P-000-JP".to_string(), 0usize, prof)];
-        let rendered = build_batch_probe_yaml(front_yaml, "Sub-JP", &wave).unwrap();
-        assert!(rendered.contains("dialer-proxy: \"Sub-JP\""), "{rendered}");
-        assert!(rendered.contains("name: OPENVPN-PROBE"), "{rendered}");
-        assert!(rendered.contains("- \"OVPN-P-000-JP\""), "{rendered}");
-        assert!(rendered.contains("MATCH,OPENVPN-PROBE"), "{rendered}");
-        assert!(!rendered.contains("MATCH,DIRECT"), "{rendered}");
-    }
 
-    #[test]
-    fn quality_tiers_prefer_stable_relays() {
-        let stable = RelayQuality { burst_bps: 6e6, steady_bps: 50960.0 * 8.0, jitter: 0.9, at: 0 };
-        let jittery = RelayQuality { burst_bps: 6e6, steady_bps: 5e6, jitter: 0.2, at: 0 };
-        let stalled = RelayQuality { burst_bps: 6e6, steady_bps: 0.0, jitter: 0.0, at: 0 };
-        let slow = RelayQuality { burst_bps: 1e5, steady_bps: 1e5, jitter: 0.9, at: 0 };
-        assert_eq!(relay_quality_tier(Some(&stable), None, false), 0);
-        assert_eq!(relay_quality_tier(None, None, false), 1);
-        assert_eq!(relay_quality_tier(Some(&slow), None, false), 3);
-        assert_eq!(relay_quality_tier(Some(&jittery), None, false), 3);
-        assert_eq!(relay_quality_tier(Some(&stable), None, true), 4);
-        assert_eq!(relay_quality_tier(Some(&stalled), None, false), 3);
-        assert_eq!(relay_quality_tier(None, Some(5e5), false), 0); // legacy fast burst
-    }
 
     #[test]
     fn openvpn_render_accepts_udp_and_caps_tcp_mtu() {
@@ -2121,108 +1725,5 @@ mod tests {
         assert_eq!(nodes[0].ping_ms, 42);
     }
 
-    #[test]
-    #[ignore]
-    fn live_vpngate_batch_probe_and_connect_via_xcore_warp() {
-        let missing = std::path::Path::new(r"D:\work\xhwarp\__no_mihomo__\mihomo.exe");
-        let work = std::env::temp_dir().join(format!("xehn-m3-vg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        let (_p, acct) = crate::warpreg::ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
-        let ep = crate::warpreg::ranked_candidates(crate::warpconf::WarpProto::Wg, "v4", "")[0].clone();
-        eprintln!("M3 live: fetching VPN Gate list through X-Core WARP {ep} (no mihomo.exe)...");
-        let mut nodes = crate::warpreg::with_temp_warp(
-            crate::warpconf::WarpProto::Wg,
-            "v4",
-            missing,
-            &work,
-            &mut |m| eprintln!("underlay: {m}"),
-            |port| fetch_nodes(Some(port)),
-        )
-        .expect("fetch VPN Gate list via X-Core WARP");
-        eprintln!("M3 live: fetched {} VPN Gate nodes", nodes.len());
-        let mut sample: Vec<VpnGateNode> = nodes
-            .drain(..)
-            .filter(|n| (n.is_tcp() || n.is_udp()) && !n.profile.trim().is_empty())
-            .take(15)
-            .collect();
-        assert!(!sample.is_empty(), "no openvpn nodes with inline profiles");
-        let (ok, fail) = probe_openvpn_batch(
-            &mut sample,
-            &acct,
-            crate::warpconf::WarpProto::Wg,
-            &ep,
-            "v4",
-            1280,
-            missing,
-            &work,
-            &mut |m| eprintln!("probe: {m}"),
-        )
-        .expect("probe_openvpn_batch via X-Core");
-        eprintln!("M3 live: batch probe done ok={ok} fail={fail}");
-        if ok == 0 {
-            let one = &sample[0..1];
-            let parsed = parse_batch_candidates(one);
-            let (fy, fn_) = crate::warpconf::render_warp_config(
-                &acct, crate::warpconf::WarpProto::Wg, &ep, "v4", 1280, 0, 0,
-            ).map(|y| (y, "WG WARP".to_string())).unwrap();
-            let cfg = build_batch_probe_yaml(&fy, &fn_, &parsed).unwrap();
-            let mut svc = xcore::xcore::service::XcoreService::start_isolated(&cfg, 0).unwrap();
-            let api = svc.api_addr.map(|a| a.port()).unwrap();
-            let w = crate::delay::measure_delay(api, &fn_, OVPN_PROBE_URL, 10_000);
-            let d = crate::delay::measure_delay(api, &parsed[0].0, OVPN_PROBE_URL, 15_000);
-            svc.stop();
-            eprintln!("M3 diag single ({}): warm={w:?} relay={d:?}", parsed[0].0);
-        }
-        let mut good: Vec<&VpnGateNode> = sample.iter().filter(|n| n.latency_ms > 0).collect();
-        good.sort_by_key(|n| n.latency_ms);
-        for g in good.iter().take(5) {
-            eprintln!("  relay {} {} ({}) proto={} latency={}ms", g.id(), g.country_short, g.ip, g.proto, g.latency_ms);
-        }
-        assert!(ok > 0, "expected at least 1 live VPN Gate relay through X-Core WARP");
 
-        // End-to-end WARP -> OpenVPN exit trace check (try up to 3 relays in case
-        // a freshly probed SoftEther relay briefly throttles/rejects reconnect).
-        let mut trace = String::new();
-        for best in good.iter().take(3) {
-            let yaml = crate::warpconf::render_openvpn_config(
-                &acct,
-                crate::warpconf::WarpProto::Wg,
-                &ep,
-                "v4",
-                1280,
-                0,
-                0,
-                &best.profile,
-            )
-            .expect("render_openvpn_config");
-            let mut svc = xcore::xcore::service::XcoreService::start_isolated(&yaml, 0).expect("svc");
-            let mixed = svc.socks_addr.port();
-            let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-            let warm = crate::delay::measure_delay(api, "OPENVPN", "http://www.gstatic.com/generate_204", 25_000);
-            let out = if warm.is_ok() {
-                std::process::Command::new("curl.exe")
-                    .args([
-                        "-sS", "-m", "15",
-                        "-x", &format!("http://127.0.0.1:{mixed}"),
-                        "https://www.cloudflare.com/cdn-cgi/trace",
-                    ])
-                    .output()
-                    .ok()
-            } else {
-                None
-            };
-            let t = out
-                .as_ref()
-                .map(|o| String::from_utf8_lossy(&o.stdout).replace('\n', " "))
-                .unwrap_or_default();
-            svc.stop();
-            eprintln!("M3 live: E2E WARP->OpenVPN ({}) delay={warm:?} trace=[{t}]", best.id());
-            if t.contains("ip=") {
-                trace = t;
-                break;
-            }
-        }
-        assert!(trace.contains("ip="), "expected cloudflare trace through OpenVPN relay");
-        let _ = std::fs::remove_dir_all(&work);
-    }
 }

@@ -2,7 +2,7 @@
 //
 // The design tokens live in `theme.slint`, shared widgets in `widgets.slint`,
 // and each page in its own file (`home.slint`, `nodes.slint`, `logs.slint`,
-// `settings.slint`, `about.slint`). Geometry follows `gui_shell_windows.go`,
+// `settings.slint`). Geometry follows `gui_shell_windows.go`,
 // `gui_chrome_windows.go` and the per-page painters of the Go client.
 
 import { Theme } from "theme.slint";
@@ -16,14 +16,11 @@ import { HomePage } from "home.slint";
 import { NodesPage } from "nodes.slint";
 import { LogsPage } from "logs.slint";
 import { SettingsPage } from "settings.slint";
-import { AboutPage } from "about.slint";
 import { VpnPicker } from "vpnpicker.slint";
 import { InputDialog } from "inputdialog.slint";
 
 export component MainWindow inherits Window {
     in property <string> app-version;
-    in property <string> about-core-sub: "";
-    in property <string> about-update-sub: "";
     in property <int> current-page: 0;
 
     // Home / connection state (filled by the app crate).
@@ -199,7 +196,6 @@ export component MainWindow inherits Window {
     callback submgr-import();
     callback submgr-delete(id: string);
     callback sub-refresh-requested();
-    callback sub-delay-requested();
     callback home-mode-requested();
     callback settings-changed();
     callback logs-tab-picked(idx: int);
@@ -207,13 +203,7 @@ export component MainWindow inherits Window {
     callback exit-picker-opened(mode: string);
     callback vp-picked(id: string);
     callback vp-refresh();
-    callback vp-delay();
     callback conn-mode-changed();
-    callback geo-download-requested();
-    callback check-update-requested();
-    callback upgrade-core-requested();
-    callback open-link-requested(url: string);
-    callback copy-diagnostics-requested();
 
     title: "XEHN VPN Client";
     icon: @image-url("../../../assets/xehn-64.png");
@@ -296,14 +286,6 @@ export component MainWindow inherits Window {
         icon: "settings";
         active: root.current-page == 3;
         clicked => { root.nav-clicked(3); }
-    }
-    NavRow {
-        x: 12px;
-        y: 332px;
-        label: Tr.pick(Tr.en, "关于", "About");
-        icon: "info";
-        active: root.current-page == 4;
-        clicked => { root.nav-clicked(4); }
     }
 
     Rectangle {
@@ -470,7 +452,6 @@ export component MainWindow inherits Window {
         submgr-import => { root.submgr-import(); }
         submgr-delete(id) => { root.submgr-delete(id); }
         sub-refresh-requested => { root.sub-refresh-requested(); }
-        sub-delay-requested => { root.sub-delay-requested(); }
     }
     if root.current-page == 2 : LogsPage {
         x: 208px;
@@ -517,7 +498,6 @@ export component MainWindow inherits Window {
         family-index <=> root.set-family-index;
         preset-index <=> root.set-preset-index;
         geo-ready <=> root.geo-ready;
-        geo-download => { root.geo-download-requested(); }
         rank-index <=> root.set-rank-index;
         region-index <=> root.set-region-index;
         mixed-port-text <=> root.set-mixed-port;
@@ -543,20 +523,6 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if root.current-page == 4 : AboutPage {
-        x: 208px;
-        y: 0;
-        width: root.width - 208px;
-        height: root.height;
-        app-version: root.app-version;
-        core-sub: root.about-core-sub;
-        update-sub: root.about-update-sub;
-        check-update => { root.check-update-requested(); }
-        upgrade-core => { root.upgrade-core-requested(); }
-        open-link(url) => { root.open-link-requested(url); }
-        copy-diagnostics => { root.copy-diagnostics-requested(); }
-    }
-
     // ---- Popup overlays (above every page, below the caption band) ------
     if root.vpn-picker-open : VpnPicker {
         x: root.vpn-pop-x-f * 1px;
@@ -578,7 +544,6 @@ export component MainWindow inherits Window {
         expanded: root.vp-expanded;
         picked(id) => { root.vp-picked(id); }
         refresh => { root.vp-refresh(); }
-        delay-test => { root.vp-delay(); }
     }
 
     // Modal text input dialog (topmost overlay).

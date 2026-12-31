@@ -59,7 +59,7 @@ fn xcore_engine_runs_warp_native() {
         let cfg = EngineConfig {
             mixed_port: mixed,
             api_port: api,
-            probe_url: "http://www.gstatic.com/generate_204".into(),
+            probe_url: String::new(),
             gogc: None,
             gomemlimit: None,
             core_dir: Some(core_dir.clone()),

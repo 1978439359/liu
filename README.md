@@ -34,6 +34,11 @@ XEHN 的 Rust 重写分支（`xehnext`）：Slint 界面 + 自研 Rust 核心 `x
   </picture>
 </p>
 
+## 网络行为 / Network behavior
+
+Rust 版不再自动检查应用更新、下载 Geo 数据、查询出口 IP/地区，或运行出口测速/周期性公网健康探测。Geo 规则只读本地文件；缺失或无效时相应分流规则不可用。VPN Gate 节点/配置、用户订阅、WARP/MASQUE 账号注册和实际隧道流量仍按用户操作运行；WARP 候选端点连接选择所需的连接测试是唯一保留的 endpoint-selection 例外。
+
+
 ## 功能
 
 - 核心：Slint 桌面壳调用自研 `xcore-run.exe`，不含 `mihomo.exe`。

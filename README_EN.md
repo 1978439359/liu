@@ -34,6 +34,11 @@ Maintained separately from the Go branch ([`main`](https://github.com/hezhanleio
   </picture>
 </p>
 
+## Network behavior
+
+The Rust app no longer checks for application updates, downloads Geo data, looks up exit IP/location, or runs exit speed tests or periodic public-endpoint health probes. Geo rules read local files only and remain unavailable when those files are missing or invalid. User-requested VPN Gate node/profile traffic, subscriptions, WARP/MASQUE account registration, and tunnel data remain enabled. WARP candidate endpoint connection selection is the sole retained endpoint-selection probe exception.
+
+
 ## Features
 
 - Core: Slint desktop shell running `xcore-run.exe`, without `mihomo.exe`.

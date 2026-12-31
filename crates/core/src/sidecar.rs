@@ -168,7 +168,7 @@ impl Sidecar {
             }
             ReadyProbe::Http { url } => {
                 let deadline = Instant::now() + Duration::from_millis(800);
-                matches!(http::probe_url_direct(url, deadline), Ok(code) if http::is_ok_status(code))
+                matches!(http::probe_local_url(url, deadline), Ok(code) if http::is_ok_status(code))
             }
         }
     }

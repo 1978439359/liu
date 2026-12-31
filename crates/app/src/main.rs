@@ -1,7 +1,7 @@
 //! XEHN Rust shell entry point.
 //!
 //! Phase 2: single instance, file logging, native window + tray icon, full
-//! Slint UI (home / nodes / logs / settings / about + popups), demo state.
+//! Slint UI (home / nodes / logs / settings + dialogs), demo state.
 //!
 //! Diagnostic environment variables:
 //! * `XEHN_SHELL_DIAG_MS` — auto-quit after N ms and log memory samples.
@@ -9,7 +9,7 @@
 //! * `XEHN_SHELL_HIDDEN=1` — keep the window hidden (baseline memory).
 //! * `XEHN_SHELL_SIZE=WxH` — override the initial logical window size.
 //! * `XEHN_THEME=dark` — dark palette (default light).
-//! * `XEHN_START_PAGE=0..4` — start on a page (home / nodes / logs / settings / about).
+//! * `XEHN_START_PAGE=0..3` — start on a page (home / nodes / logs / settings).
 //! * `XEHN_DEMO=connected|connecting|idle` — demo session state.
 //! * `XEHN_DEMO_POPUP=mode|proto|vpnregion|vpnregion-expanded` — open a popup.
 //! * `XEHN_DEMO_SETTINGS=openvpn|allowlan` — preset settings switches.
@@ -170,12 +170,9 @@ struct DemoLog {
 const DEMO_LOGS: &[DemoLog] = &[
     DemoLog { level: 0, time: "08:40:12.104", msg: "程序启动 v0.1.0 · 主题 浅色 · 语言 简体中文" },
     DemoLog { level: 0, time: "08:40:12.210", msg: "加载设置完成：连接模式 WARP，协议 AWG" },
-    DemoLog { level: 0, time: "08:40:12.480", msg: "内核自检通过：mihomo 就绪，混合端口 7890" },
-    DemoLog { level: 1, time: "08:40:14.032", msg: "端点测速超时：162.159.192.1:2408（重试 1/3）" },
-    DemoLog { level: 0, time: "08:40:14.906", msg: "已连接：出口 103.148.47.19（日本 · JP）· 47 ms" },
-    DemoLog { level: 0, time: "08:40:21.317", msg: "延迟测试完成：80/80 · 成功 31 / 失败 49" },
+    DemoLog { level: 0, time: "08:40:12.480", msg: "本地核心就绪，混合端口 7890" },
+    DemoLog { level: 0, time: "08:40:14.906", msg: "隧道核心已启动" },
     DemoLog { level: 2, time: "08:40:33.550", msg: "write tcp 127.0.0.1:7890: use of closed network connection" },
-    DemoLog { level: 0, time: "08:40:40.001", msg: "定时健康检查：隧道正常，RTT 46 ms" },
 ];
 
 /// Push rows (already filtered by the level tab) and the unfiltered per-level
@@ -346,176 +343,6 @@ struct EngineShared {
     geo_cc: String,
     city: String,
     latency_ms: i32,
-}
-
-/// Ask Cloudflare's trace endpoint for the connection's IP and colo. Used
-/// only as an IP fallback when the geo-IP API is unreachable.
-fn probe_cloudflare_trace(proxy_port: u16) -> Option<(String, String)> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("curl.exe")
-        .args([
-            "-sS",
-            "-m",
-            "8",
-            "-x",
-            &format!("http://127.0.0.1:{proxy_port}"),
-            "https://www.cloudflare.com/cdn-cgi/trace",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let body = String::from_utf8_lossy(&out.stdout);
-    let mut ip = String::new();
-    let mut colo = String::new();
-    for line in body.lines() {
-        if let Some(v) = line.strip_prefix("ip=") {
-            ip = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("colo=") {
-            colo = v.trim().to_string();
-        }
-    }
-    if ip.is_empty() || colo.is_empty() {
-        return None;
-    }
-    Some((ip, colo))
-}
-
-/// Probe the real exit IP and its geo-IP location through the tunnel.
-///
-/// The country/city MUST come from a geo-IP database on the actual egress IP
-/// (what IP check websites show). The Cloudflare trace `colo` is the
-/// datacenter terminating the WARP session, not where the IP is registered:
-/// with single-layer WARP from mainland China the traffic egresses through a
-/// domestic Cloudflare CDN address (104.28.x geolocates to CN) while the
-/// trace still reports `colo=AMS`/`SJC`; mapping colo to a country made the
-/// client claim 荷兰/新加坡/美国 while every IP site showed 中国.
-fn probe_exit_info(proxy_port: u16) -> Option<(String, String, String)> {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let url = "http://ip-api.com/json/?fields=status,country,countryCode,city,query";
-    if let Ok(body) = xehnext_core::http::fetch_via_http_proxy(proxy_port, url, deadline, 8192)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
-        && v.get("status").and_then(|x| x.as_str()) == Some("success")
-        && let Some(ip) = v.get("query").and_then(|x| x.as_str())
-        && !ip.is_empty()
-    {
-        let cc = v
-            .get("countryCode")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let city = v
-            .get("city")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        return Some((ip.to_string(), cc, city));
-    }
-    // Geo-IP API unreachable: keep the real IP, leave location unknown rather
-    // than showing a misleading datacenter country.
-    probe_cloudflare_trace(proxy_port).map(|(ip, _)| (ip, String::new(), String::new()))
-}
-
-/// WARP protocol key <-> home pill label.
-/// Set while a Geo ruleset download/check is in flight (one at a time).
-type GeoResultRx = mpsc::Receiver<Result<bool, String>>;
-
-static GEO_DOWNLOADING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Kick off a background Geo data download / freshness check. Prefers the live
-/// tunnel's mixed port, otherwise builds a temporary underlay matching the
-/// current mode (WARP protocol or subscription node) so the CDN mirrors are
-/// reached quickly and reliably; direct CDN is only the last fallback.
-fn launch_geo_task(
-    shared_settings: Arc<Mutex<Settings>>,
-    engine_shared: Option<Arc<Mutex<EngineShared>>>,
-    rx_slot: Rc<RefCell<Option<GeoResultRx>>>,
-    forced: bool,
-    reason: &'static str,
-) -> bool {
-    if GEO_DOWNLOADING.swap(true, Ordering::SeqCst) {
-        log::info!("geo: 已有下载/检查任务进行中，跳过（{reason}）");
-        return false;
-    }
-    let (tx, rx) = mpsc::channel::<Result<bool, String>>();
-    if let Ok(mut slot) = rx_slot.try_borrow_mut() {
-        *slot = Some(rx);
-    }
-    let live_port = engine_shared.as_ref().and_then(|sh| {
-        let st = sh.lock().ok()?;
-        if st.phase == EnginePhase::Connected {
-            shared_settings.lock().ok().map(|g| g.mixed_port)
-        } else {
-            None
-        }
-    });
-    std::thread::spawn(move || {
-        let res = (|| -> Result<bool, String> {
-            let dir = xehnext_core::paths::core_dir()
-                .ok_or_else(|| "未找到内核目录".to_string())?;
-            let bin = dir.join("mihomo.exe");
-            log::info!("geo: 开始任务（{reason}，forced={forced}）");
-            if let Some(port) = live_port {
-                let mut logf = |m: &str| log::info!("geo: {m}");
-                return xehnext_core::geo::ensure_geo_fresh(
-                    &dir, &bin, Some(port), forced, &mut logf,
-                );
-            }
-            let snap = shared_settings
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let work = xehnext_core::paths::work_dir();
-            let via_underlay: Result<bool, String> = if snap.conn_mode == "subscription" {
-                xehnext_core::engine::with_subscription_underlay(
-                    &snap,
-                    &bin,
-                    &work,
-                    &mut |m| log::info!("geo: {m}"),
-                    |port| {
-                        let mut logf = |m: &str| log::info!("geo: {m}");
-                        xehnext_core::geo::ensure_geo_fresh(
-                            &dir, &bin, Some(port), forced, &mut logf,
-                        )
-                    },
-                )
-            } else {
-                let proto = xehnext_core::warpconf::WarpProto::parse(&snap.warp_proto);
-                let family = snap.family.clone();
-                xehnext_core::warpreg::with_temp_warp(
-                    proto,
-                    &family,
-                    &bin,
-                    &work,
-                    &mut |m| log::info!("geo: {m}"),
-                    |port| {
-                        let mut logf = |m: &str| log::info!("geo: {m}");
-                        xehnext_core::geo::ensure_geo_fresh(
-                            &dir, &bin, Some(port), forced, &mut logf,
-                        )
-                    },
-                )
-            };
-            match via_underlay {
-                Ok(v) => Ok(v),
-                Err(e) => {
-                    log::warn!("geo: 经前置下载失败（{e}），尝试直连 CDN…");
-                    let mut logf = |m: &str| log::info!("geo: {m}");
-                    xehnext_core::geo::ensure_geo_fresh(&dir, &bin, None, true, &mut logf)
-                }
-            }
-        })();
-        GEO_DOWNLOADING.store(false, Ordering::SeqCst);
-        let _ = tx.send(res);
-    });
-    true
 }
 
 /// Fetch the VPN Gate list through `proxy_port` and cross-check every relay's
@@ -1411,12 +1238,12 @@ fn push_picker_models(
         w.set_vpn_picker_selected(s.region.clone().into());
         let status = if en {
             format!(
-                "Psiphon server list · {} regions · auto-updated after connect",
+                "Psiphon regions · {} regions",
                 regions.len()
             )
         } else {
             format!(
-                "Psiphon 服务器列表 · {} 个地区 · 连接成功后自动更新",
+                "Psiphon 地区列表 · {} 个地区",
                 regions.len()
             )
         };
@@ -1657,7 +1484,7 @@ fn push_settings(window: &crate::MainWindow, s: &Settings) {
     window.set_set_font_index(font_to_idx(&s.font_scale));
     window.set_set_family_index(family_to_idx(&s.family));
     window.set_set_preset_index(preset_to_idx(&s.proxy_mode));
-    window.set_set_rank_index(if s.endpoint_rank == "speed" { 1 } else { 0 });
+    window.set_set_rank_index(0);
     window.set_set_region_index(region_to_idx(&s.region));
     window.set_set_mixed_port(s.mixed_port.to_string().into());
     window.set_set_lan_user(s.lan_user.clone().into());
@@ -1700,33 +1527,7 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
             let mut watchdog_spawned = false;
             let health_secs = env_ms("XEHN_HEALTH_SECS").unwrap_or(20).clamp(5, 3600);
             let mut guard = HealthGuard::new(Duration::from_secs(health_secs), 2);
-            // OpenVPN: sliding-window degradation detector (40 s, 3 failures or
-            // < 60 % success ratio over at least 4 probes).
-            let mut ovpn_window =
-                SlidingHealth::new(Duration::from_secs(40), 4, 3, 0.6);
-            let mut last_ovpn_bw: Option<Instant> = None;
-            let mut ovpn_notice_on = false;
-            let (exit_tx, exit_rx) = mpsc::channel::<Option<(String, String, String)>>();
-            let mut probe_in_flight = false;
-            let mut last_probe: Option<Instant> = None;
-            let mut last_ovpn_probe: Option<Instant> = None;
             loop {
-                // Drain exit-IP lookup results (sent from the probe thread).
-                while let Ok(res) = exit_rx.try_recv() {
-                    probe_in_flight = false;
-                    let mut st = shared_thread.lock().unwrap();
-                    if matches!(st.phase, EnginePhase::Connected) {
-                        match res {
-                            Some((ip, cc, city)) => {
-                                log::info!("exit: ip={ip} cc={cc} city={city}");
-                                st.exit_ip = ip;
-                                st.geo_cc = cc;
-                                st.city = city;
-                            }
-                            None => log::warn!("exit: ip lookup failed (will retry)"),
-                        }
-                    }
-                }
                 // Reference for sleep/wake detection: a 250 ms wait that
                 // returns seconds late means the machine was suspended.
                 let wait_start = Instant::now();
@@ -1899,10 +1700,6 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                                     log::error!("engine: connect failed: {}", st.last_error);
                                 } else {
                                     guard.reset();
-                                    ovpn_window.reset();
-                                    ovpn_notice_on = false;
-                                    last_ovpn_probe = Some(Instant::now());
-                                    last_ovpn_bw = Some(Instant::now());
                                     {
                                         let mut st = shared_thread.lock().unwrap();
                                         st.phase = EnginePhase::Connected;
@@ -1916,14 +1713,7 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                                         report.latency_ms,
                                         report.attempts
                                     );
-                                    // Exit IP lookup runs off-thread through the tunnel.
-                                    probe_in_flight = true;
-                                    last_probe = Some(Instant::now());
-                                    let tx = exit_tx.clone();
-                                    let port = engine.config.mixed_port;
-                                    std::thread::spawn(move || {
-                                        let _ = tx.send(probe_exit_info(port));
-                                    });
+
                                 }
                             }
                             Err(err) => {
@@ -1952,8 +1742,6 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                         }
                         engine.disconnect(&mut |line| log::info!("outbound: {line}"));
                         guard.reset();
-                        ovpn_window.reset();
-                        ovpn_notice_on = false;
                         let mut st = shared_thread.lock().unwrap();
                         st.phase = EnginePhase::Stopped;
                         st.notice.clear();
@@ -1963,7 +1751,6 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                         st.geo_cc.clear();
                         st.city.clear();
                         st.latency_ms = 0;
-                        probe_in_flight = false;
                     }
                     Ok(EngineCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                         log::info!("engine: shutting down");
@@ -1986,43 +1773,14 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                         let connected =
                             matches!(shared_thread.lock().unwrap().phase, EnginePhase::Connected);
                         if connected {
-                            // Retry the exit lookup if the first attempt failed.
-                            if !probe_in_flight
-                                && shared_thread.lock().unwrap().exit_ip.is_empty()
-                                && last_probe.is_none_or(|t| t.elapsed() > Duration::from_secs(10))
-                            {
-                                probe_in_flight = true;
-                                last_probe = Some(Instant::now());
-                                let tx = exit_tx.clone();
-                                let port = engine.config.mixed_port;
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(probe_exit_info(port));
-                                });
-                            }
+
                             engine.manager.tick(&mut |line| log::info!("outbound: {line}"));
                             if resumed {
                                 guard.reset();
                                 guard.should_check(now); // re-arm timer
                             }
                             let health_kind = engine.target_kind();
-                            // OpenVPN exits can wedge behind a flaky volunteer
-                            // relay: probe every 8 s with a 6 s ceiling using an
-                            // IP-literal URL (no tunnel DNS). A 40 s sliding
-                            // window catches intermittent failures that the old
-                            // "2 consecutive failures" rule never saw.
-                            let health_due = if health_kind == xehnext_core::ExitKind::OpenVpn {
-                                if resumed
-                                    || last_ovpn_probe
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(8))
-                                {
-                                    last_ovpn_probe = Some(now);
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                resumed || guard.should_check(now)
-                            };
+                            let health_due = resumed || guard.should_check(now);
                             let mut need_recover = false;
                             let mut recover_reason = String::new();
                             if health_due {
@@ -2032,119 +1790,14 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                                     _ => Duration::from_secs(8),
                                 };
                                 let h = engine.manager.health(health_kind, health_to);
-                                if health_kind == xehnext_core::ExitKind::OpenVpn {
-                                    let pinned = !engine.config.openvpn_node.trim().is_empty();
-                                    let mut deg = ovpn_window.record(now, h.up);
-                                    if !h.up {
-                                        log::warn!(
-                                            "health: OpenVPN 数据面探测失败：{}",
-                                            h.detail
-                                        );
-                                    }
-                                    // Every ~45 s also sample sustained bandwidth:
-                                    // a relay can stay reachable yet collapse to a
-                                    // few hundred Kbps (the 4K stall failure mode).
-                                    let bw_due = h.up
-                                        && last_ovpn_bw.is_none_or(|t| {
-                                            now.duration_since(t) >= Duration::from_secs(45)
-                                        });
-                                    if bw_due {
-                                        last_ovpn_bw = Some(now);
-                                        if let Some(bps) = engine
-                                            .manager
-                                            .bandwidth(xehnext_core::ExitKind::OpenVpn)
-                                        {
-                                            let mbps = bps * 8.0 / 1e6;
-                                            if bps
-                                                < xehnext_core::vpngate::OPENVPN_SESSION_MIN_BPS
-                                            {
-                                                log::warn!(
-                                                    "health: OpenVPN 出口带宽劣化（{:.2} Mbps < {:.2} Mbps），计入健康窗口",
-                                                    mbps,
-                                                    xehnext_core::vpngate::OPENVPN_SESSION_MIN_BPS
-                                                        * 8.0
-                                                        / 1e6
-                                                );
-                                                deg = ovpn_window.record(now, false);
-                                            } else {
-                                                log::info!(
-                                                    "health: OpenVPN 出口带宽采样 {:.2} Mbps",
-                                                    mbps
-                                                );
-                                            }
-                                        }
-                                    }
-                                    match deg {
-                                        Some(d) => {
-                                            let relay = engine
-                                                .manager
-                                                .current_relay(xehnext_core::ExitKind::OpenVpn)
-                                                .unwrap_or_default();
-                                            let summary = format!(
-                                                "最近 {} 次探测 {} 次失败（成功率 {:.0}%）",
-                                                d.total,
-                                                d.failures,
-                                                d.ok_ratio * 100.0
-                                            );
-                                            if pinned {
-                                                if !ovpn_notice_on {
-                                                    log::warn!(
-                                                        "health: 固定节点 {} 质量劣化（{}）；保持固定节点不自动切换，建议切换节点或改用自动选择",
-                                                        relay,
-                                                        summary
-                                                    );
-                                                    ovpn_notice_on = true;
-                                                    let en = settings
-                                                        .lock()
-                                                        .map(|s| s.lang == "en")
-                                                        .unwrap_or(false);
-                                                    shared_thread.lock().unwrap().notice = if en {
-                                                        "Fixed node quality is poor; switch node or use Auto".into()
-                                                    } else {
-                                                        "固定节点质量差，建议切换节点或改用自动选择".into()
-                                                    };
-                                                }
-                                                if d.all_failed && d.total >= 3 {
-                                                    need_recover = true;
-                                                    recover_reason = format!(
-                                                        "固定节点 {} 连续无响应（{}），重试同一节点",
-                                                        relay, summary
-                                                    );
-                                                }
-                                            } else {
-                                                if !ovpn_notice_on {
-                                                    log::warn!(
-                                                        "health: 自动模式 OpenVPN 出口质量劣化（{}），切换下一个中继",
-                                                        summary
-                                                    );
-                                                }
-                                                if !relay.is_empty() {
-                                                    xehnext_core::vpngate::mark_relay_degraded(
-                                                        &relay,
-                                                    );
-                                                }
-                                                need_recover = true;
-                                                recover_reason =
-                                                    format!("自动模式质量劣化（{}）", summary);
-                                            }
-                                        }
-                                        None => {
-                                            if ovpn_notice_on {
-                                                log::info!("health: OpenVPN 出口健康窗口恢复");
-                                                ovpn_notice_on = false;
-                                                shared_thread.lock().unwrap().notice.clear();
-                                            }
-                                            guard.record(true);
-                                        }
-                                    }
-                                } else if h.up {
+                                if h.up {
                                     guard.record(true);
                                 } else {
-                                    log::warn!("health: 数据面探测失败：{}", h.detail);
+                                    log::warn!("health: local tunnel core is not ready: {}", h.detail);
                                     if guard.record(false) {
                                         need_recover = true;
                                         recover_reason = format!(
-                                            "连续 {} 次探测失败",
+                                            "core not ready after {} local checks",
                                             guard.consecutive_failures()
                                         );
                                     }
@@ -2160,10 +1813,6 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                                 }) {
                                     Ok(r) => {
                                         guard.reset();
-                                        ovpn_window.reset();
-                                        ovpn_notice_on = false;
-                                        last_ovpn_probe = Some(Instant::now());
-                                        last_ovpn_bw = Some(Instant::now());
                                         log::info!(
                                             "health: 自愈重连成功 ({} ms)",
                                             r.latency_ms
@@ -2176,8 +1825,6 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                                         st.geo_cc.clear();
                                         st.city.clear();
                                         drop(st);
-                                        probe_in_flight = false;
-                                        last_probe = None;
                                     }
                                     Err(e) => {
                                         log::error!("health: 自愈重连失败: {e}");
@@ -2195,11 +1842,6 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                             }
                         } else {
                             guard.reset();
-                            ovpn_window.reset();
-                            if ovpn_notice_on {
-                                ovpn_notice_on = false;
-                                shared_thread.lock().unwrap().notice.clear();
-                            }
                         }
                     }
                 }
@@ -2425,22 +2067,13 @@ fn main() {
     // runtime sources from settings.sub_sources + the XEHN_SUB_FILE dev override.
     let input_field = Rc::new(RefCell::new(String::new()));
     let pending_rx: Rc<RefCell<Option<SourceLoadRx>>> = Rc::new(RefCell::new(None));
-    let delay_rx: Rc<RefCell<Option<DelayResRx>>> = Rc::new(RefCell::new(None));
     // Exit picker state: VPN Gate relays (embedded snapshot / cache) and the
     // worker channels for refresh + latency test.
     let vp_nodes: Rc<RefCell<Vec<xehnext_core::vpngate::VpnGateNode>>> =
         Rc::new(RefCell::new(xehnext_core::vpngate::load_cached()));
     type VpRefreshRx = mpsc::Receiver<Result<Vec<xehnext_core::vpngate::VpnGateNode>, String>>;
-    type VpDelayRx =
-        mpsc::Receiver<(Vec<xehnext_core::vpngate::VpnGateNode>, usize, usize)>;
-    type PsiphonRegionsRx = mpsc::Receiver<Result<Vec<String>, String>>;
     let vp_refresh_rx: Rc<RefCell<Option<VpRefreshRx>>> = Rc::new(RefCell::new(None));
-    let vp_delay_rx: Rc<RefCell<Option<VpDelayRx>>> = Rc::new(RefCell::new(None));
     let vp_expanded: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-    let geo_rx: Rc<RefCell<Option<GeoResultRx>>> = Rc::new(RefCell::new(None));
-    let geo_pending_bypass = Rc::new(Cell::new(false));
-    let psiphon_regions_rx: Rc<RefCell<Option<PsiphonRegionsRx>>> =
-        Rc::new(RefCell::new(None));
     let sub_ui = Rc::new(RefCell::new(SubUi {
         sources: build_runtime_sources(&settings),
         active_sub: settings.active_sub.clone(),
@@ -3164,319 +2797,17 @@ fn main() {
             });
         });
     }
-    {
-        let weak = window.as_weak();
-        let shared_settings = shared_settings.clone();
-        let vp_nodes = vp_nodes.clone();
-        let vp_delay_rx = vp_delay_rx.clone();
-        window.on_vp_delay(move || {
-            let Some(w) = weak.upgrade() else { return };
-            let mode = w.get_vp_mode().to_string();
-            if mode != "openvpn" {
-                // Psiphon list is built-in and has no latency test (Go layout).
-                return;
-            }
-            let en = shared_settings
-                .lock()
-                .map(|g| g.lang == "en")
-                .unwrap_or(false);
-            if vp_delay_rx.borrow().is_some() {
-                return;
-            }
-            let snap = shared_settings
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let full = vp_nodes.borrow().clone();
-            let pinned = snap.openvpn_node.trim().to_string();
-            let region = snap.openvpn_region.trim().to_ascii_uppercase();
-            let is_target = |n: &xehnext_core::vpngate::VpnGateNode| -> bool {
-                if !pinned.is_empty() {
-                    n.id() == pinned
-                } else if !region.is_empty() {
-                    n.country_short.eq_ignore_ascii_case(&region)
-                } else {
-                    false
-                }
-            };
-            let subset: Vec<xehnext_core::vpngate::VpnGateNode> = full
-                .iter()
-                .filter(|n| is_target(n))
-                .cloned()
-                .collect();
-            if subset.is_empty() {
-                let msg = if pinned.is_empty() && region.is_empty() {
-                    if en {
-                        "Select a country (or pin a relay) first; latency test covers that country only"
-                    } else {
-                        "请先点击选择一个国家（或固定节点），延迟测试只测该国节点"
-                    }
-                } else if en {
-                    "No relays in the selected country; refresh nodes first"
-                } else {
-                    "所选国家没有节点，请先刷新节点"
-                };
-                log::info!("exit picker: {msg}");
-                w.set_vp_status(msg.into());
-                return;
-            }
-            let scope_label = if !pinned.is_empty() {
-                format!("固定节点 {pinned}")
-            } else {
-                format!("国家 {region}")
-            };
-            w.set_vp_busy(true);
-            w.set_vp_status(
-                (if en {
-                    format!("Testing {} relays of {} (OpenVPN handshake)…", subset.len(), scope_label)
-                } else {
-                    format!("正在测试 {scope_label} 的 {} 个节点（OpenVPN 握手）…", subset.len())
-                })
-                .into(),
-            );
-            let (proto, family) = (
-                xehnext_core::warpconf::WarpProto::parse(&snap.warp_proto),
-                snap.family.clone(),
-            );
-            // Only the selected country is probed; mirror-pool relays get their
-            // OpenVPN profiles downloaded on demand first.
-            let mut target_nodes = subset;
-            let (tx, rx) = mpsc::channel();
-            *vp_delay_rx.borrow_mut() = Some(rx);
-            std::thread::spawn(move || {
-                let mut full = full;
-                let batch = (|| -> Result<(usize, usize), String> {
-                    let core_dir = xehnext_core::paths::core_dir()
-                        .ok_or_else(|| "core dir not found".to_string())?;
-                    let bin = core_dir.join("mihomo.exe");
-                    let work = xehnext_core::paths::work_dir();
-                    if target_nodes.iter().any(|n| {
-                        n.profile.trim().is_empty() && !n.profile_sha.trim().is_empty()
-                    }) {
-                        let res = if snap.conn_mode == "subscription" {
-                            xehnext_core::engine::with_subscription_underlay(
-                                &snap,
-                                &bin,
-                                &work,
-                                &mut |m| log::info!("vpngate profile: {m}"),
-                                |port| {
-                                    xehnext_core::vpngate::ensure_mirror_profiles(
-                                        &mut target_nodes,
-                                        port,
-                                        10_000,
-                                        &mut |m| log::info!("vpngate: {m}"),
-                                    );
-                                    Ok(())
-                                },
-                            )
-                        } else {
-                            xehnext_core::warpreg::with_temp_warp(
-                                proto,
-                                &family,
-                                &bin,
-                                &work,
-                                &mut |m| log::info!("vpngate profile: {m}"),
-                                |port| {
-                                    xehnext_core::vpngate::ensure_mirror_profiles(
-                                        &mut target_nodes,
-                                        port,
-                                        10_000,
-                                        &mut |m| log::info!("vpngate: {m}"),
-                                    );
-                                    Ok(())
-                                },
-                            )
-                        };
-                        if let Err(e) = res {
-                            log::warn!("vpngate: profile fetch failed: {e}");
-                        }
-                    }
-                    let usable = target_nodes
-                        .iter()
-                        .filter(|n| (n.is_tcp() || n.is_udp()) && !n.profile.trim().is_empty())
-                        .count();
-                    log::info!(
-                        "vpngate: latency test scope: {scope_label}, {} candidate(s), {} with profile",
-                        target_nodes.len(),
-                        usable
-                    );
-                    if usable == 0 {
-                        return Err("所选范围的节点配置为空（无法进行 OpenVPN 握手测试）".to_string());
-                    }
-                    // Mandatory front proxy: subscription mode MUST probe through
-                    // the active subscription node (never WARP or direct); WARP
-                    // mode probes through the ranked WARP endpoints.
-                    if snap.conn_mode == "subscription" {
-                        log::info!(
-                            "vpngate: batch OpenVPN probe via subscription front, scope {}",
-                            scope_label
-                        );
-                        xehnext_core::vpngate::probe_openvpn_batch_with_subscription(
-                            &mut target_nodes,
-                            &snap,
-                            &bin,
-                            &work,
-                            &mut |m| log::info!("vpngate probe: {m}"),
-                        )
-                    } else {
-                        let (_p, acct) =
-                            xehnext_core::warpreg::ensure_account(&mut |_| {})?;
-                        let candidates =
-                            xehnext_core::warpreg::ranked_candidates(proto, &family, "");
-                        if candidates.is_empty() {
-                            return Err("no WARP endpoint for probe".to_string());
-                        }
-                        let mut last_err = String::new();
-                        let mut res = None;
-                        for ep in candidates.iter().take(3) {
-                            log::info!(
-                                "vpngate: batch OpenVPN probe via {} ({}) scope {}",
-                                ep,
-                                proto.name(),
-                                scope_label
-                            );
-                            match xehnext_core::vpngate::probe_openvpn_batch(
-                                &mut target_nodes,
-                                &acct,
-                                proto,
-                                ep,
-                                &family,
-                                1280,
-                                &bin,
-                                &work,
-                                &mut |m| log::info!("vpngate probe: {m}"),
-                            ) {
-                                Ok(v) => {
-                                    res = Some(Ok(v));
-                                    break;
-                                }
-                                Err(e) => {
-                                    log::warn!("vpngate: probe via {ep} failed: {e}");
-                                    last_err = e;
-                                }
-                            }
-                        }
-                        res.unwrap_or(Err(last_err))
-                    }
-                })();
-                let (ok, fail) = match batch {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // Never fall back to direct TCP connect against VPN Gate relays.
-                        log::warn!(
-                            "vpngate: batch OpenVPN probe failed via front ({e}); direct probe disabled"
-                        );
-                        let mut failed = 0usize;
-                        for n in target_nodes.iter_mut() {
-                            if n.is_tcp() || n.is_udp() {
-                                n.latency_ms = -1;
-                                failed += 1;
-                            }
-                        }
-                        (0, failed)
-                    }
-                };
-                // Merge the tested subset (latency + lazily fetched profile/class)
-                // back into the full list and persist.
-                let map: std::collections::HashMap<String, (i64, String, String)> = target_nodes
-                    .iter()
-                    .map(|n| (n.id(), (n.latency_ms, n.profile.clone(), n.class.clone())))
-                    .collect();
-                for n in full.iter_mut() {
-                    if let Some((lat, prof, class)) = map.get(&n.id()) {
-                        n.latency_ms = *lat;
-                        if !prof.is_empty() {
-                            n.profile = prof.clone();
-                        }
-                        if !class.is_empty() {
-                            n.class = class.clone();
-                        }
-                    }
-                }
-                xehnext_core::vpngate::sort_nodes(&mut full);
-                let _ = xehnext_core::vpngate::save_cache(&full);
-                log::info!(
-                    "exit picker: latency test scope {} done ({} ok / {} failed)",
-                    scope_label,
-                    ok,
-                    fail
-                );
-                let _ = tx.send((full, ok, fail));
-            });
-        });
-    }
-
-    // 测速 (sub delay): only meaningful while mihomo is running; one worker
-    // thread queries /proxies/<name>/delay for each visible node and the poll
-    // timer below applies the results.
-    {
-        let weak = window.as_weak();
-        let sub_ui = sub_ui.clone();
-        let shared_settings = shared_settings.clone();
-        let delay_rx = delay_rx.clone();
-        let engine_shared = engine.as_ref().map(|(h, _)| h.shared.clone());
-        window.on_sub_delay_requested(move || {
-            let connected = engine_shared
-                .as_ref()
-                .and_then(|sh| sh.lock().ok().map(|st| st.phase == EnginePhase::Connected))
-                .unwrap_or(false);
-            if !connected {
-                log::warn!("sub: 测速需要先连接（mihomo 未运行）");
-                return;
-            }
-            let api_port = shared_settings.lock().map(|st| st.api_port).unwrap_or(9090);
-            let mut names: Vec<String> = {
-                let ui = sub_ui.borrow();
-                ui.active_nodes().iter().map(|n| n.name.clone()).collect()
-            };
-            names.sort();
-            names.dedup();
-            if names.is_empty() {
-                return;
-            }
-            log::info!(
-                "delay: measuring {} node(s) via 127.0.0.1:{api_port}",
-                names.len()
-            );
-            let (tx, rx) = mpsc::channel();
-            *delay_rx.borrow_mut() = Some(rx);
-            std::thread::spawn(move || {
-                for name in names {
-                    let res = xehnext_core::delay::measure_delay(
-                        api_port,
-                        &name,
-                        "http://www.gstatic.com/generate_204",
-                        3000,
-                    );
-                    match &res {
-                        Ok(ms) => log::info!("delay: {name} -> {ms} ms"),
-                        Err(e) => log::warn!("delay: {name} -> 超时/失败: {e}"),
-                    }
-                    if tx.send(vec![(name, res)]).is_err() {
-                        break;
-                    }
-                }
-            });
-            let _ = weak.upgrade();
-        });
-    }
     // Poll timer for background source loads + delay measurements (120 ms).
     let poll_timer = slint::Timer::default();
     {
         let weak = window.as_weak();
         let sub_ui = sub_ui.clone();
         let pending_rx = pending_rx.clone();
-        let delay_rx = delay_rx.clone();
         let shared_settings = shared_settings.clone();
         let vp_nodes = vp_nodes.clone();
         let vp_refresh_rx = vp_refresh_rx.clone();
-        let vp_delay_rx = vp_delay_rx.clone();
         let vp_expanded = vp_expanded.clone();
-        let psiphon_regions_rx = psiphon_regions_rx.clone();
-        let geo_rx = geo_rx.clone();
-        let geo_pending_bypass = geo_pending_bypass.clone();
         let engine_shared = engine.as_ref().map(|(h, _)| h.shared.clone());
-        let mut was_connected = false;
         poll_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(120),
@@ -3525,142 +2856,11 @@ fn main() {
                 if clear_pending && let Ok(mut r) = pending_rx.try_borrow_mut() {
                     *r = None;
                 }
-                // ---- latency measurements
-                let mut clear_delay = false;
-                if let Ok(rx_ref) = delay_rx.try_borrow()
-                    && let Some(rx) = rx_ref.as_ref()
-                {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(batch) => {
-                                if let Ok(mut ui) = sub_ui.try_borrow_mut() {
-                                    for (name, res) in batch {
-                                        for src in ui.sources.iter_mut() {
-                                            for n in src.nodes.iter_mut() {
-                                                if n.name == name {
-                                                    match &res {
-                                                        Ok(ms) => {
-                                                            n.ms = *ms as i32;
-                                                            n.err = false;
-                                                        }
-                                                        Err(_) => {
-                                                            n.ms = 0;
-                                                            n.err = true;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                changed_rows = true;
-                                changed_home = true;
-                            }
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                clear_delay = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if clear_delay && let Ok(mut r) = delay_rx.try_borrow_mut() {
-                    *r = None;
-                }
                 if changed_rows {
                     push_sub_rows(&w, &sub_ui.borrow());
                 }
                 if changed_home {
                     push_home_sub(&w, &sub_ui.borrow());
-                }
-                // ---- Psiphon region auto-update: triggered once when a
-                // Psiphon session becomes Connected (the official server list
-                // is then fetched and replaces the picker's region table).
-                let now_connected = engine_shared
-                    .as_ref()
-                    .and_then(|sh| sh.lock().ok().map(|st| st.phase == EnginePhase::Connected))
-                    .unwrap_or(false);
-                if now_connected && !was_connected {
-                    let want_psiphon = shared_settings
-                        .lock()
-                        .map(|g| g.psiphon && !g.openvpn)
-                        .unwrap_or(false);
-                    if want_psiphon && psiphon_regions_rx.borrow().is_none() {
-                        let (tx, rx) = mpsc::channel();
-                        *psiphon_regions_rx.borrow_mut() = Some(rx);
-                        std::thread::spawn(move || {
-                            let res = xehnext_core::regions::refresh();
-                            let _ = tx.send(res);
-                        });
-                        log::info!("psiphon: connected -> refreshing region list from official server list");
-                    }
-                }
-                was_connected = now_connected;
-                // ---- Geo ruleset download / freshness result
-                let taken_geo = geo_rx.borrow_mut().take();
-                if let Some(rx) = taken_geo {
-                    match rx.try_recv() {
-                        Ok(res) => {
-                            let ready = xehnext_core::paths::core_dir()
-                                .is_some_and(|d| xehnext_core::geo::geo_data_ready(&d));
-                            w.set_geo_ready(ready);
-                            match res {
-                                Ok(changed) => {
-                                    log::info!(
-                                        "geo: 任务完成（geo ready={ready}, changed={changed}）"
-                                    );
-                                    if geo_pending_bypass.get() && ready {
-                                        geo_pending_bypass.set(false);
-                                        w.set_set_preset_index(0);
-                                        w.invoke_settings_changed();
-                                        log::info!("geo: 规则数据就绪，已启用「绕过大陆」");
-                                    } else if changed {
-                                        log::info!("geo: 分流规则已更新，重连后生效");
-                                    }
-                                }
-                                Err(e) => {
-                                    log::error!("geo: {e}");
-                                    w.set_vp_status(e.into());
-                                }
-                            }
-                        }
-                        Err(mpsc::TryRecvError::Empty) => {
-                            *geo_rx.borrow_mut() = Some(rx);
-                        }
-                        Err(mpsc::TryRecvError::Disconnected) => {}
-                    }
-                }
-                // ---- Psiphon region refresh result
-                let taken_psiphon = psiphon_regions_rx.borrow_mut().take();
-                if let Some(rx) = taken_psiphon {
-                    match rx.try_recv() {
-                        Ok(res) => match res {
-                            Ok(codes) => {
-                                log::info!(
-                                    "psiphon: region list updated ({} regions)",
-                                    codes.len()
-                                );
-                                if w.get_vpn_picker_open() && w.get_vp_mode() == "psiphon" {
-                                    let s = shared_settings
-                                        .lock()
-                                        .map(|g| g.clone())
-                                        .unwrap_or_default();
-                                    push_picker_models(
-                                        &w,
-                                        "psiphon",
-                                        &vp_nodes.borrow(),
-                                        &s,
-                                        "",
-                                    );
-                                }
-                            }
-                            Err(e) => log::warn!("psiphon: region refresh failed: {e}"),
-                        },
-                        Err(mpsc::TryRecvError::Empty) => {
-                            *psiphon_regions_rx.borrow_mut() = Some(rx);
-                        }
-                        Err(mpsc::TryRecvError::Disconnected) => {}
-                    }
                 }
                 // ---- exit picker: VPN Gate refresh result
                 // NOTE: take the receiver out before matching; holding the
@@ -3718,47 +2918,7 @@ fn main() {
                         }
                     }
                 }
-                // ---- exit picker: OpenVPN latency test result
-                let taken_delay = vp_delay_rx.borrow_mut().take();
-                if let Some(rx) = taken_delay {
-                    match rx.try_recv() {
-                        Ok((list, ok_n, fail_n)) => {
-                            w.set_vp_busy(false);
-                            *vp_nodes.borrow_mut() = list;
-                            log::info!(
-                                "exit picker: OpenVPN latency test done ({} ok / {} failed)",
-                                ok_n,
-                                fail_n
-                            );
-                            let s = shared_settings
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            push_picker_models(
-                                &w,
-                                "openvpn",
-                                &vp_nodes.borrow(),
-                                &s,
-                                &vp_expanded.borrow(),
-                            );
-                            let en = s.lang == "en";
-                            w.set_vp_status(
-                                (if en {
-                                    format!("Latency test done: {ok_n} ok / {fail_n} failed")
-                                } else {
-                                    format!("延迟测试完成：成功 {ok_n} / 失败 {fail_n}")
-                                })
-                                .into(),
-                            );
-                        }
-                        Err(mpsc::TryRecvError::Empty) => {
-                            *vp_delay_rx.borrow_mut() = Some(rx);
-                        }
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            w.set_vp_busy(false);
-                        }
-                    }
-                }
+
             },
         );
     }
@@ -4027,11 +3187,11 @@ fn main() {
                     (
                         2,
                         "AWG",
-                        "103.148.47.19",
-                        "JP",
-                        if en { "Japan · JP" } else { "日本 · JP" },
-                        if en { "Tokyo, Japan" } else { "Japan 东京" },
-                        47,
+                        "",
+                        "",
+                        "",
+                        "",
+                        0,
                         1,
                     )
                 }
@@ -4130,7 +3290,7 @@ fn main() {
             s.font_scale = font_from_idx(w.get_set_font_index()).into();
             s.family = family_from_idx(w.get_set_family_index()).into();
             s.proxy_mode = preset_from_idx(w.get_set_preset_index()).into();
-            s.endpoint_rank = if w.get_set_rank_index() == 1 { "speed".into() } else { "ping".into() };
+            s.endpoint_rank = "candidate".into();
             // s.region / openvpn_region / openvpn_node are owned by the exit
             // picker callbacks, not by the old index row.
             s.autostart = w.get_set_autostart();
@@ -4354,30 +3514,6 @@ fn main() {
                     log::info!("protocol picked while busy: disconnecting to apply on next connect");
                     let _ = tx.send(EngineCommand::Disconnect);
                 }
-            }
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let shared_settings = shared_settings_early.clone();
-        let geo_rx_cb = geo_rx.clone();
-        let geo_pending_bypass_cb = geo_pending_bypass.clone();
-        let eng_shared = engine.as_ref().map(|(h, _)| h.shared.clone());
-        window.on_geo_download_requested(move || {
-            let Some(w) = weak.upgrade() else { return };
-            geo_pending_bypass_cb.set(true);
-            let started = launch_geo_task(
-                shared_settings.clone(),
-                eng_shared.clone(),
-                geo_rx_cb.clone(),
-                false,
-                "manual-click",
-            );
-            if started {
-                w.set_geo_ready(false);
-                log::info!("geo: 缺少 Geo 数据，开始下载（约 13 MB）…");
-            } else {
-                log::info!("geo: 规则数据正在下载中…");
             }
         });
     }
@@ -4614,185 +3750,6 @@ fn main() {
                 }
                 other => log::warn!("add menu picked unknown item: {other}"),
             }
-        });
-    }
-    window.on_open_link_requested(|url| {
-        if let Err(e) = xehnext_sys::open_url(url.as_str()) {
-            log::error!("about: open link failed ({url}): {e}");
-        } else {
-            log::info!("about: opened {url}");
-        }
-    });
-    {
-        let shared_settings = shared_settings_early.clone();
-        let eng_shared = engine.as_ref().map(|(h, _)| h.shared.clone());
-        let weak = window.as_weak();
-        window.on_copy_diagnostics_requested(move || {
-            let st_cfg = shared_settings.lock().map(|g| g.clone()).unwrap_or_default();
-            let en = st_cfg.lang == "en";
-            let (phase, ip, cc, city, lat, err) = eng_shared
-                .as_ref()
-                .and_then(|s| s.lock().ok())
-                .map(|g| {
-                    (
-                        format!("{:?}", g.phase),
-                        g.exit_ip.clone(),
-                        g.geo_cc.clone(),
-                        g.city.clone(),
-                        g.latency_ms,
-                        g.last_error.clone(),
-                    )
-                })
-                .unwrap_or_else(|| ("Demo".into(), String::new(), String::new(), String::new(), 0, String::new()));
-            let elev = xehnext_sys::proc::is_elevated();
-            let log_file = log_dir().join("shell.log");
-            let text = format!(
-                "XEHN v{APP_VERSION}\nOS: windows\nElevated: {elev}\nCore: {}\nMode: {} / {}\nTUN: {}\nMixedPort: {}\nPhase: {phase}\nExit: {ip} ({cc} {city})\nLatency: {lat} ms\nLastError: {err}\nLog: {}\n",
-                st_cfg.core_engine,
-                st_cfg.conn_mode,
-                st_cfg.proxy_mode,
-                st_cfg.tun_mode,
-                st_cfg.mixed_port,
-                log_file.display(),
-            );
-            match xehnext_sys::clipboard::set_clipboard_text(&text) {
-                Ok(()) => {
-                    log::info!("about: diagnostics copied to clipboard");
-                    if let Some(w) = weak.upgrade() {
-                        w.set_about_update_sub(
-                            (if en {
-                                "Diagnostics copied to clipboard"
-                            } else {
-                                "诊断信息已复制到剪贴板"
-                            })
-                            .into(),
-                        );
-                    }
-                }
-                Err(e) => log::error!("about: copy diagnostics failed: {e}"),
-            }
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let shared_settings = shared_settings_early.clone();
-        window.on_check_update_requested(move || {
-            let en = shared_settings.lock().map(|g| g.lang == "en").unwrap_or(false);
-            if let Some(w) = weak.upgrade() {
-                w.set_about_update_sub(
-                    (if en { "Checking releases…" } else { "正在检查更新…" }).into(),
-                );
-            }
-            let weak_bg = weak.clone();
-            std::thread::spawn(move || {
-                use std::os::windows::process::CommandExt;
-                let mut cmd = std::process::Command::new("curl.exe");
-                cmd.args([
-                    "-sSL",
-                    "-m",
-                    "8",
-                    "-H",
-                    "User-Agent: xehn-client",
-                    "https://api.github.com/repos/hezhanleiok/xehn/releases/latest",
-                ]);
-                cmd.creation_flags(0x0800_0000);
-                let msg = match cmd.output() {
-                    Ok(out) if out.status.success() => {
-                        let parsed: Result<serde_json::Value, _> =
-                            serde_json::from_slice(&out.stdout);
-                        match parsed
-                            .ok()
-                            .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(String::from))
-                        {
-                            Some(tag) => {
-                                let clean = tag.trim_start_matches('v');
-                                if clean == APP_VERSION {
-                                    if en {
-                                        format!("Up to date (v{APP_VERSION})")
-                                    } else {
-                                        format!("已是最新版本（v{APP_VERSION}）")
-                                    }
-                                } else if en {
-                                    format!("New release available: {tag} (current v{APP_VERSION})")
-                                } else {
-                                    format!("发现新版本：{tag}（当前 v{APP_VERSION}）")
-                                }
-                            }
-                            None => {
-                                if en {
-                                    "No release info returned".into()
-                                } else {
-                                    "未获取到发布版本信息".into()
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        if en {
-                            "Update check failed (network unreachable)".into()
-                        } else {
-                            "检查更新失败（网络不可达）".into()
-                        }
-                    }
-                };
-                log::info!("about: update check -> {msg}");
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak_bg.upgrade() {
-                        w.set_about_update_sub(msg.into());
-                    }
-                });
-            });
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let shared_settings = shared_settings_early.clone();
-        window.on_upgrade_core_requested(move || {
-            let en = shared_settings.lock().map(|g| g.lang == "en").unwrap_or(false);
-            let weak_bg = weak.clone();
-            std::thread::spawn(move || {
-                use std::os::windows::process::CommandExt;
-                let mihomo_ver = xehnext_core::paths::core_dir()
-                    .map(|d| d.join("mihomo.exe"))
-                    .filter(|p| p.is_file())
-                    .and_then(|bin| {
-                        let mut cmd = std::process::Command::new(bin);
-                        cmd.arg("-v");
-                        cmd.creation_flags(0x0800_0000);
-                        cmd.output().ok()
-                    })
-                    .map(|out| {
-                        String::from_utf8_lossy(&out.stdout)
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string()
-                    })
-                    .filter(|s| !s.is_empty());
-                let msg = match mihomo_ver {
-                    Some(v) => {
-                        if en {
-                            format!("X-Core built-in · fallback {v}")
-                        } else {
-                            format!("X-Core 内置 · 回退 {v}")
-                        }
-                    }
-                    None => {
-                        if en {
-                            "X-Core built-in (mihomo.exe not found)".into()
-                        } else {
-                            "X-Core 内置（未找到 mihomo.exe）".into()
-                        }
-                    }
-                };
-                log::info!("about: core probe -> {msg}");
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak_bg.upgrade() {
-                        w.set_about_core_sub(msg.into());
-                    }
-                });
-            });
         });
     }
     window.on_nodes_sub_picked(|id| {
@@ -5064,89 +4021,17 @@ fn main() {
                 if which == "refresh" {
                     w.invoke_vp_refresh();
                     log::info!("diag: vp-refresh invoked");
-                } else if which == "delay" {
-                    w.invoke_vp_delay();
-                    log::info!("diag: vp-delay invoked");
                 }
             }
         });
     }
 
-    // ---- Geo ruleset: reflect readiness in the UI, auto-download when
-    // missing, and periodically check for updates (Go: 60 h interval, never
-    // replaces while a session is active).
-    {
-        let geo_ready0 = xehnext_core::paths::core_dir()
-            .is_some_and(|d| xehnext_core::geo::geo_data_ready(&d));
-        window.set_geo_ready(geo_ready0);
-        log::info!(
-            "geo: ready={geo_ready0} dir={:?}",
-            xehnext_core::paths::core_dir()
-        );
-        let eng_shared_geo = engine.as_ref().map(|(h, _)| h.shared.clone());
-        if !geo_ready0 {
-            log::info!("geo: 缺少 Geo 数据，后台自动下载（约 13 MB）…");
-            launch_geo_task(
-                shared_settings_early.clone(),
-                eng_shared_geo.clone(),
-                geo_rx.clone(),
-                false,
-                "startup-missing",
-            );
-        } else if xehnext_core::paths::core_dir()
-            .is_some_and(|d| xehnext_core::geo::geo_auto_check_due(&d))
-        {
-            // Go waits two minutes so startup probes get the network first.
-            let ss = shared_settings_early.clone();
-            let rx = geo_rx.clone();
-            let es = eng_shared_geo.clone();
-            slint::Timer::single_shot(Duration::from_secs(120), move || {
-                let busy = es
-                    .as_ref()
-                    .and_then(|sh| sh.lock().ok().map(|st| {
-                        matches!(st.phase, EnginePhase::Connected | EnginePhase::Connecting)
-                    }))
-                    .unwrap_or(false);
-                if busy {
-                    log::info!("geo: 会话进行中，规则自动更新本次只检查不替换");
-                } else {
-                    launch_geo_task(ss.clone(), es.clone(), rx.clone(), false, "auto-due");
-                }
-            });
-        }
-        // Retry periodically (30 min): a session that was active at the due
-        // time must not block the check forever; 60 h interval keeps this cheap.
-        let geo_timer = slint::Timer::default();
-        let ss = shared_settings_early.clone();
-        let rx = geo_rx.clone();
-        let es = eng_shared_geo;
-        geo_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_secs(30 * 60),
-            move || {
-                let dir = match xehnext_core::paths::core_dir() {
-                    Some(d) => d,
-                    None => return,
-                };
-                if !xehnext_core::geo::geo_data_ready(&dir)
-                    || !xehnext_core::geo::geo_auto_check_due(&dir)
-                {
-                    return;
-                }
-                let phase = es
-                    .as_ref()
-                    .and_then(|sh| sh.lock().ok().map(|st| st.phase));
-                if matches!(phase, Some(EnginePhase::Connected) | Some(EnginePhase::Connecting)) {
-                    log::info!("geo: 会话进行中，规则自动更新本次只检查不替换");
-                    return;
-                }
-                launch_geo_task(ss.clone(), es.clone(), rx.clone(), false, "auto-periodic");
-            },
-        );
-        // keep the timer alive for the event loop
-        let _ = Box::leak(Box::new(geo_timer));
-    }
-
+    // Geo databases are read from the local core directory only. Missing or
+    // invalid files disable GeoIP/GeoSite routing; the app never downloads them.
+    let geo_ready0 = xehnext_core::paths::core_dir()
+        .is_some_and(|d| xehnext_core::geo::geo_data_ready(&d));
+    window.set_geo_ready(geo_ready0);
+    log::info!("geo: local data ready={geo_ready0}");
     if (std::env::var("XEHN_AUTO_CONNECT").as_deref() == Ok("1") || settings.auto_connect)
         && let Some((handle, _)) = &engine
     {
@@ -5189,7 +4074,6 @@ fn main() {
         scale
     );
 
-    // First event-loop tick: the window is on screen and about to render.
     let tick_started = started;
     slint::Timer::single_shot(Duration::from_millis(0), move || {
         log::info!("event loop running after {} ms", tick_started.elapsed().as_millis());
